@@ -43,6 +43,10 @@ export class RustDeskWebClient {
   private configuredH = 0;
   private chunkTs = 0;
   private activeWebCodecs = false;
+  private annexParts: Uint8Array[] = [];
+  private annexIsKey = false;
+  private annexW = 0;
+  private annexH = 0;
 
   private canvas: HTMLCanvasElement | null = null;
   private ctx: CanvasRenderingContext2D | null = null;
@@ -367,10 +371,46 @@ export class RustDeskWebClient {
   private handleAnnexBFrame(buf: ArrayBuffer) {
     if (buf.byteLength <= 5 || this.closed) return;
     const view = new Uint8Array(buf);
-    const isKey = view[0] === 1;
-    const w = (view[1] << 8) | view[2];
-    const h = (view[3] << 8) | view[4];
-    const payload = view.subarray(5);
+    const flags = view[0];
+    const isKeyFrag = (flags & 1) !== 0;
+    const isStart = (flags & 2) !== 0;
+    const isEnd = (flags & 4) !== 0;
+    const fragW = (view[1] << 8) | view[2];
+    const fragH = (view[3] << 8) | view[4];
+    const part = view.subarray(5);
+
+    let isKey = isKeyFrag;
+    let w = fragW;
+    let h = fragH;
+    let payload: Uint8Array;
+
+    if (isStart && isEnd) {
+      // Single-packet frame (99% of delta frames) — zero copy!
+      this.annexParts.length = 0;
+      payload = part;
+    } else {
+      if (isStart) {
+        this.annexParts = [part.slice()];
+        this.annexIsKey = isKeyFrag;
+        this.annexW = fragW;
+        this.annexH = fragH;
+      } else if (this.annexParts.length > 0) {
+        this.annexParts.push(part.slice());
+      }
+      if (!isEnd || this.annexParts.length === 0) return;
+
+      const totalLen = this.annexParts.reduce((s, p) => s + p.byteLength, 0);
+      payload = new Uint8Array(totalLen);
+      let off = 0;
+      for (const p of this.annexParts) {
+        payload.set(p, off);
+        off += p.byteLength;
+      }
+      this.annexParts.length = 0;
+      isKey = this.annexIsKey;
+      w = this.annexW;
+      h = this.annexH;
+    }
 
     if (w > 0 && h > 0 && (w !== this.remoteWidth || h !== this.remoteHeight)) {
       this.remoteWidth = w;

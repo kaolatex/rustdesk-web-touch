@@ -696,38 +696,37 @@ class DirectAnnexBStreamer:
             return None
         payload = b"".join(chunks)
         is_key = 1 if (force_key or b"\x00\x00\x00\x01\x67" in payload[:64] or b"\x00\x00\x01\x67" in payload[:64]) else 0
-        header = bytes([is_key, (w >> 8) & 0xFF, w & 0xFF, (h >> 8) & 0xFF, h & 0xFF])
-        return header + payload
+        return (is_key, w, h, payload)
 
     async def _run(self):
         interval = 1.0 / max(15, min(60, self.track.active_fps))
-        last_sent = 0.0
+        max_chunk = 48000  # Keep every SCTP message <= 48 KB (well below 64 KB WebRTC limit)
         while not self._closed and self.channel.readyState == "open":
-            # Zero-bloat backpressure: never queue frames if DataChannel buffer > 96 KB
-            if getattr(self.channel, "bufferedAmount", 0) > 98304:
-                await asyncio.sleep(0.008)
+            if getattr(self.channel, "bufferedAmount", 0) > 131072:
+                await asyncio.sleep(0.006)
                 continue
 
             t0 = time.perf_counter()
-            # Force a refresh frame at least once per 1.5s or whenever requested
             need_key = self._force_key
             if need_key:
                 self._force_key = False
-            elif (t0 - last_sent) > 1.5 and self.track._last_frame is not None:
-                # Keepalive frame unimportant when static on ordered channel
-                pass
 
-            pkt = await asyncio.to_thread(self._capture_and_encode_annexb, need_key)
-            if pkt is not None and not self._closed and self.channel.readyState == "open":
+            res = await asyncio.to_thread(self._capture_and_encode_annexb, need_key)
+            if res is not None and not self._closed and self.channel.readyState == "open":
+                is_key, w, h, payload = res
+                total = len(payload)
                 try:
-                    self.channel.send(pkt)
-                    last_sent = time.perf_counter()
+                    for offset in range(0, total, max_chunk):
+                        part = payload[offset : offset + max_chunk]
+                        flags = (1 if is_key else 0) | (2 if offset == 0 else 0) | (4 if offset + max_chunk >= total else 0)
+                        hdr = bytes([flags, (w >> 8) & 0xFF, w & 0xFF, (h >> 8) & 0xFF, h & 0xFF])
+                        self.channel.send(hdr + part)
                 except Exception:
                     break
 
             elapsed = time.perf_counter() - t0
             is_idle = (time.perf_counter() - self.track._last_activity) > 0.35
-            wait = 0.045 if (pkt is None and is_idle) else max(0.004, interval - elapsed)
+            wait = 0.045 if (res is None and is_idle) else max(0.004, interval - elapsed)
             await asyncio.sleep(wait)
 
 
