@@ -41,13 +41,79 @@ import aiortc.codecs.vpx as _vpx_codec
 from aiortc.rtcrtpsender import RTCRtpSender
 from aiortc.sdp import candidate_from_sdp
 
-# Boost WebRTC encoder bitrate from aiortc's blurry 0.5 Mbps default to crisp 6-10 Mbps Full HD
-_h264_codec.DEFAULT_BITRATE = 6_000_000
-_h264_codec.MIN_BITRATE = 2_000_000
-_h264_codec.MAX_BITRATE = 10_000_000
-_vpx_codec.DEFAULT_BITRATE = 6_000_000
-_vpx_codec.MIN_BITRATE = 2_000_000
-_vpx_codec.MAX_BITRATE = 10_000_000
+# Boost WebRTC encoder bitrate from aiortc's blurry 0.5 Mbps default to crisp 5-8 Mbps Full HD
+_h264_codec.DEFAULT_BITRATE = 5_000_000
+_h264_codec.MIN_BITRATE = 1_500_000
+_h264_codec.MAX_BITRATE = 8_000_000
+_vpx_codec.DEFAULT_BITRATE = 5_000_000
+_vpx_codec.MIN_BITRATE = 1_500_000
+_vpx_codec.MAX_BITRATE = 8_000_000
+
+
+def _install_fast_h264_encoder():
+    """
+    Patch aiortc's H264Encoder to use GPU NVENC (when available) or libx264
+    with preset=ultrafast (aiortc defaults to preset=medium which burns ~30% CPU).
+    """
+    def _fast_encode_frame(self, frame: av.VideoFrame, force_keyframe: bool):
+        if self.codec and (
+            frame.width != self.codec.width
+            or frame.height != self.codec.height
+            or abs(self.target_bitrate - self.codec.bit_rate) / max(1, self.codec.bit_rate) > 0.15
+        ):
+            self.reset()
+
+        if force_keyframe:
+            frame.pict_type = av.video.frame.PictureType.I
+        else:
+            frame.pict_type = av.video.frame.PictureType.NONE
+
+        if self.codec is None:
+            codec = None
+            # Try NVIDIA GPU hardware encoder first (near-zero CPU)
+            try:
+                hw = av.CodecContext.create("h264_nvenc", "w")
+                hw.width = frame.width
+                hw.height = frame.height
+                hw.bit_rate = self.target_bitrate
+                hw.pix_fmt = "nv12"
+                hw.framerate = fractions.Fraction(_h264_codec.MAX_FRAME_RATE, 1)
+                hw.time_base = fractions.Fraction(1, _h264_codec.MAX_FRAME_RATE)
+                hw.options = {"preset": "p1", "tune": "ull", "zerolatency": "1"}
+                hw.open()
+                codec = hw
+            except Exception:
+                codec = None
+
+            if codec is None:
+                codec = av.CodecContext.create("libx264", "w")
+                codec.width = frame.width
+                codec.height = frame.height
+                codec.bit_rate = self.target_bitrate
+                codec.pix_fmt = "yuv420p"
+                codec.framerate = fractions.Fraction(_h264_codec.MAX_FRAME_RATE, 1)
+                codec.time_base = fractions.Fraction(1, _h264_codec.MAX_FRAME_RATE)
+                codec.options = {
+                    "preset": "ultrafast",
+                    "tune": "zerolatency",
+                    "level": "41",
+                    "threads": "2",
+                }
+                codec.profile = "Baseline"
+
+            self.codec = codec
+
+        data_to_send = b""
+        for package in self.codec.encode(frame):
+            data_to_send += bytes(package)
+
+        if data_to_send:
+            yield from self._split_bitstream(data_to_send)
+
+    _h264_codec.H264Encoder._encode_frame = _fast_encode_frame
+
+
+_install_fast_h264_encoder()
 
 DEFAULT_SIGNAL_URL = "wss://rustdesk-touch-signal.kaov8v5.workers.dev"
 
@@ -353,13 +419,14 @@ def handle_input_payload(data: dict, coord_w: int, coord_h: int):
             key_vk(vk, False, ext)
 
 
-# ==================== 60 FPS WebRTC Desktop Video Track ====================
+# ==================== Adaptive-FPS WebRTC Desktop Video Track ====================
 class DesktopVideoTrack(VideoStreamTrack):
     kind = "video"
 
-    def __init__(self, fps: int = 60, max_width: int = 1280):
+    def __init__(self, fps: int = 30, max_width: int = 1920):
         super().__init__()
-        self.fps = max(15, min(60, fps))
+        self.active_fps = max(15, min(60, fps))
+        self.idle_fps = 2.0
         self.max_width = max_width
         self.sct = mss.MSS()
         self.mon = self.sct.monitors[1]
@@ -373,26 +440,44 @@ class DesktopVideoTrack(VideoStreamTrack):
             self.out_w = (self.src_w // 2) * 2
             self.out_h = (self.src_h // 2) * 2
         self._start = time.perf_counter()
-        self._frame_idx = 0
+        self._last_activity = self._start
+        self._prev_sample: Optional[bytes] = None
+        self._last_frame: Optional[av.VideoFrame] = None
+
+    def mark_active(self):
+        self._last_activity = time.perf_counter()
 
     def _grab_frame(self) -> av.VideoFrame:
         raw = self.sct.grab(self.mon)
+        bgra = raw.bgra
+        sample = bgra[::4096]
+
+        if self._prev_sample is not None and sample == self._prev_sample and self._last_frame is not None:
+            return self._last_frame
+
+        self._prev_sample = sample
+        self._last_activity = time.perf_counter()
+
         if self.out_w != self.src_w or self.out_h != self.src_h:
-            img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+            img = Image.frombytes("RGB", raw.size, bgra, "raw", "BGRX")
             img = img.resize((self.out_w, self.out_h), Image.Resampling.BILINEAR)
-            return av.VideoFrame.from_image(img)
-        arr = np.frombuffer(raw.bgra, dtype=np.uint8).reshape((self.src_h, self.src_w, 4))
-        return av.VideoFrame.from_ndarray(arr, format="bgra")
+            frame = av.VideoFrame.from_image(img)
+        else:
+            arr = np.frombuffer(bgra, dtype=np.uint8).reshape((self.src_h, self.src_w, 4))
+            frame = av.VideoFrame.from_ndarray(arr, format="bgra")
+        self._last_frame = frame
+        return frame
 
     async def recv(self) -> av.VideoFrame:
-        target_time = self._start + (self._frame_idx / self.fps)
-        wait = target_time - time.perf_counter()
-        if wait > 0:
-            await asyncio.sleep(wait)
+        now = time.perf_counter()
+        is_idle = (now - self._last_activity) > 0.45
+        target_fps = self.idle_fps if is_idle else self.active_fps
+        await asyncio.sleep(1.0 / target_fps)
+
         frame = await asyncio.to_thread(self._grab_frame)
-        frame.pts = self._frame_idx
-        frame.time_base = fractions.Fraction(1, self.fps)
-        self._frame_idx += 1
+        pts_ms = int((time.perf_counter() - self._start) * 90000)
+        frame.pts = pts_ms
+        frame.time_base = fractions.Fraction(1, 90000)
         return frame
 
     def stop(self):
@@ -533,6 +618,7 @@ class HostEngine:
                     if payload.get("type") == "ping":
                         channel.send(json.dumps({"type": "pong", "ts": payload.get("ts")}))
                         return
+                    video_track.mark_active()
                     handle_input_payload(payload, coord_w, coord_h)
 
             @pc.on("connectionstatechange")
