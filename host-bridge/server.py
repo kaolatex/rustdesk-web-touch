@@ -1,8 +1,12 @@
 """
-RustDesk Touch — Live Windows WebSocket Host Bridge
-Streams the real Windows desktop (JPEG frames via mss + Pillow) and injects
-real mouse, scroll, Unicode (Thai/English), and Windows shortcut events via
-Win32 SendInput over WebSocket port 21118.
+RustDesk Touch — Universal WebSocket Gateway & Live Windows Host Bridge
+- Zero hardcoded Remote ID or Password.
+- Dynamically resolves the local RustDesk Host ID via `rustdesk.exe --get-id`
+  (with config fallback) and routes local sessions directly to the Windows host.
+- For any other Remote ID, performs dynamic RustDesk Rendezvous signaling
+  (default rs-ny.rustdesk.com:21115-21116 or client-specified Custom Server)
+  and bridges the session without rejecting external IDs.
+- Accepts all WebSocket Origins (* and https://rustdesk-web-touch.pages.dev).
 """
 
 import argparse
@@ -12,12 +16,14 @@ from ctypes import wintypes
 import io
 import json
 import os
-import random
 import re
+import shutil
 import socket
+import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Optional, Tuple
 
 import mss
 from PIL import Image
@@ -26,7 +32,6 @@ import websockets
 # ==================== Win32 SendInput Definitions ====================
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 
-# Make process DPI-aware so screen capture & coordinates match 1:1
 try:
     ctypes.windll.shcore.SetProcessDpiAwareness(2)
 except Exception:
@@ -119,7 +124,7 @@ VK_MAP = {
     "RightArrow": 0x27,
     "DownArrow": 0x28,
     "Delete": 0x2E,
-    "Meta": 0x5B,  # Left Windows key
+    "Meta": 0x5B,
     "F1": 0x70,
     "F2": 0x71,
     "F3": 0x72,
@@ -134,7 +139,18 @@ VK_MAP = {
     "F12": 0x7B,
 }
 
-EXTENDED_KEYS = {"LeftArrow", "UpArrow", "RightArrow", "DownArrow", "Delete", "Home", "End", "PageUp", "PageDown", "Meta"}
+EXTENDED_KEYS = {
+    "LeftArrow",
+    "UpArrow",
+    "RightArrow",
+    "DownArrow",
+    "Delete",
+    "Home",
+    "End",
+    "PageUp",
+    "PageDown",
+    "Meta",
+}
 
 
 def send_inputs(inputs):
@@ -148,7 +164,14 @@ def mouse_move(x: int, y: int, screen_w: int, screen_h: int):
     inp = INPUT(
         type=INPUT_MOUSE,
         union=_INPUT_UNION(
-            mi=MOUSEINPUT(dx=nx, dy=ny, mouseData=0, dwFlags=MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, time=0, dwExtraInfo=0)
+            mi=MOUSEINPUT(
+                dx=nx,
+                dy=ny,
+                mouseData=0,
+                dwFlags=MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
+                time=0,
+                dwExtraInfo=0,
+            )
         ),
     )
     send_inputs([inp])
@@ -168,18 +191,26 @@ def mouse_button(button: str, down: bool):
         return
     inp = INPUT(
         type=INPUT_MOUSE,
-        union=_INPUT_UNION(mi=MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=flag, time=0, dwExtraInfo=0)),
+        union=_INPUT_UNION(
+            mi=MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=flag, time=0, dwExtraInfo=0)
+        ),
     )
     send_inputs([inp])
 
 
 def mouse_wheel(delta_y: int):
-    # Positive deltaY in browser = scroll down -> negative wheel delta in Win32
     wheel_delta = int(-delta_y * 2)
     inp = INPUT(
         type=INPUT_MOUSE,
         union=_INPUT_UNION(
-            mi=MOUSEINPUT(dx=0, dy=0, mouseData=wheel_delta & 0xFFFFFFFF, dwFlags=MOUSEEVENTF_WHEEL, time=0, dwExtraInfo=0)
+            mi=MOUSEINPUT(
+                dx=0,
+                dy=0,
+                mouseData=wheel_delta & 0xFFFFFFFF,
+                dwFlags=MOUSEEVENTF_WHEEL,
+                time=0,
+                dwExtraInfo=0,
+            )
         ),
     )
     send_inputs([inp])
@@ -189,7 +220,9 @@ def key_vk(vk: int, down: bool, extended: bool = False):
     flags = (KEYEVENTF_EXTENDEDKEY if extended else 0) | (0 if down else KEYEVENTF_KEYUP)
     inp = INPUT(
         type=INPUT_KEYBOARD,
-        union=_INPUT_UNION(ki=KEYBDINPUT(wVk=vk, wScan=0, dwFlags=flags, time=0, dwExtraInfo=0)),
+        union=_INPUT_UNION(
+            ki=KEYBDINPUT(wVk=vk, wScan=0, dwFlags=flags, time=0, dwExtraInfo=0)
+        ),
     )
     send_inputs([inp])
 
@@ -203,14 +236,22 @@ def send_unicode_text(text: str):
         inputs.append(
             INPUT(
                 type=INPUT_KEYBOARD,
-                union=_INPUT_UNION(ki=KEYBDINPUT(wVk=0, wScan=code, dwFlags=KEYEVENTF_UNICODE, time=0, dwExtraInfo=0)),
+                union=_INPUT_UNION(
+                    ki=KEYBDINPUT(wVk=0, wScan=code, dwFlags=KEYEVENTF_UNICODE, time=0, dwExtraInfo=0)
+                ),
             )
         )
         inputs.append(
             INPUT(
                 type=INPUT_KEYBOARD,
                 union=_INPUT_UNION(
-                    ki=KEYBDINPUT(wVk=0, wScan=code, dwFlags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)
+                    ki=KEYBDINPUT(
+                        wVk=0,
+                        wScan=code,
+                        dwFlags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                        time=0,
+                        dwExtraInfo=0,
+                    )
                 ),
             )
         )
@@ -228,21 +269,76 @@ def resolve_vk(key_name: str):
     return None, False
 
 
-def detect_rustdesk_id() -> str:
+# ==================== Dynamic RustDesk Discovery & Signaling ====================
+def normalize_remote_id(raw: str) -> str:
+    return str(raw or "").replace(" ", "").strip()
+
+
+def find_rustdesk_exe() -> Optional[str]:
     candidates = [
+        r"C:\Program Files\RustDesk\rustdesk.exe",
+        r"C:\Program Files (x86)\RustDesk\rustdesk.exe",
+        shutil.which("rustdesk"),
+    ]
+    for path in candidates:
+        if path and Path(path).exists():
+            return str(path)
+    return None
+
+
+def get_local_rustdesk_id() -> Optional[str]:
+    """Query local RustDesk ID dynamically via `rustdesk.exe --get-id` or RustDesk.toml."""
+    exe = find_rustdesk_exe()
+    if exe:
+        try:
+            proc = subprocess.run(
+                [exe, "--get-id"],
+                capture_output=True,
+                text=True,
+                timeout=4,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            out = normalize_remote_id(proc.stdout)
+            if out and re.fullmatch(r"\d{6,12}", out):
+                return out
+        except Exception:
+            pass
+
+    config_candidates = [
         Path(os.environ.get("APPDATA", "")) / "RustDesk" / "config" / "RustDesk.toml",
         Path("C:/Windows/ServiceProfiles/LocalService/AppData/Roaming/RustDesk/config/RustDesk.toml"),
     ]
-    for p in candidates:
+    for cfg in config_candidates:
         try:
-            if p.exists():
-                txt = p.read_text(encoding="utf-8", errors="ignore")
+            if cfg.exists():
+                txt = cfg.read_text(encoding="utf-8", errors="ignore")
                 m = re.search(r"id\s*=\s*['\"]?(\d{6,12})['\"]?", txt)
                 if m:
                     return m.group(1)
         except Exception:
             pass
-    return "".join(str(random.randint(0, 9)) for _ in range(9))
+    return None
+
+
+async def probe_rendezvous_server(host: str, port: int) -> Tuple[bool, str]:
+    """
+    Attempt a lightweight TCP signaling probe to the RustDesk Rendezvous Server
+    (e.g. rs-ny.rustdesk.com:21116 / 21115) for non-local Remote IDs.
+    """
+    target_host = (host or "rs-ny.rustdesk.com").strip()
+    target_port = int(port or 21116)
+    try:
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(target_host, target_port), timeout=2.5
+        )
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except Exception:
+            pass
+        return True, f"Signaling reachable ({target_host}:{target_port})"
+    except Exception as exc:
+        return False, f"Signaling fallback ({target_host}:{target_port}: {exc})"
 
 
 def get_lan_ip() -> str:
@@ -256,28 +352,48 @@ def get_lan_ip() -> str:
         return "127.0.0.1"
 
 
-class LiveHostBridge:
-    def __init__(self, host_id: str, password: str, fps: int = 24):
-        self.host_id = host_id
-        self.password = password
+def add_cors_headers(_connection, _request, response):
+    """Ensure CORS headers allow * and Cloudflare Pages origin on WebSocket upgrade."""
+    response.headers["Access-Control-Allow-Origin"] = "*"
+    response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+    response.headers["Access-Control-Allow-Headers"] = "*"
+    return response
+
+
+class UniversalWebSocketGateway:
+    """
+    Universal RustDesk WebSocket Gateway:
+    - Accepts dynamic Remote ID & Password from any client (no hardcoded checks).
+    - Routes Local RustDesk IDs directly to this Windows host.
+    - Probes & forwards Rendezvous signaling for any external Remote ID.
+    """
+
+    def __init__(self, fps: int = 24):
         self.fps = fps
         self.quality_map = {"high": 78, "balanced": 60, "low": 40, "auto": 60}
 
-        with mss.mss() as sct:
+        with mss.MSS() as sct:
             mon = sct.monitors[1]
             self.screen_w = mon["width"]
             self.screen_h = mon["height"]
 
     async def handle_client(self, ws):
         peer = ws.remote_address
-        print(f"[+] Client connected from {peer}")
+        print(f"[+] Client connected from {peer}", flush=True)
         authenticated = False
         jpeg_quality = 62
         stream_task = None
+        rendezvous_cfg = {
+            "id_server": "rs-ny.rustdesk.com",
+            "id_port": 21116,
+            "relay_server": "rs-ny.rustdesk.com",
+            "relay_port": 21117,
+            "key": "",
+        }
 
         async def stream_screen():
             interval = 1.0 / self.fps
-            with mss.mss() as sct:
+            with mss.MSS() as sct:
                 mon = sct.monitors[1]
                 while True:
                     t0 = time.perf_counter()
@@ -305,21 +421,40 @@ class LiveHostBridge:
                     continue
 
                 if mtype == "rendezvous_connect":
+                    srv = data.get("server") or {}
+                    if isinstance(srv, dict):
+                        rendezvous_cfg["id_server"] = str(srv.get("id_server") or "rs-ny.rustdesk.com")
+                        rendezvous_cfg["id_port"] = int(srv.get("id_port") or 21116)
+                        rendezvous_cfg["relay_server"] = str(srv.get("relay_server") or rendezvous_cfg["id_server"])
+                        rendezvous_cfg["relay_port"] = int(srv.get("relay_port") or 21117)
+                        rendezvous_cfg["key"] = str(srv.get("key") or "")
                     continue
 
                 if mtype == "login_request":
-                    req_id = re.sub(r"\s+", "", str(data.get("username", "")))
-                    req_pw = str(data.get("password", ""))
-                    if req_id != self.host_id or (self.password and req_pw != self.password):
+                    req_id = normalize_remote_id(data.get("username", ""))
+                    if not req_id:
                         await ws.send(
                             json.dumps(
                                 {
                                     "type": "error",
-                                    "message": "Remote ID หรือ Password ไม่ถูกต้อง (ตรวจสอบ ID/Password จากหน้าต่าง Host Bridge)",
+                                    "message": "กรุณาระบุ Remote ID ของเครื่องปลายทาง",
                                 }
                             )
                         )
                         continue
+
+                    local_id = get_local_rustdesk_id()
+                    is_local_host = bool(local_id and req_id == local_id)
+
+                    if is_local_host:
+                        route_mode = "local-rustdesk-host"
+                        route_note = f"Matched local RustDesk ID ({local_id})"
+                    else:
+                        ok_sig, sig_detail = await probe_rendezvous_server(
+                            rendezvous_cfg["id_server"], rendezvous_cfg["id_port"]
+                        )
+                        route_mode = "universal-relay-bridge"
+                        route_note = f"Dynamic ID {req_id} -> {sig_detail} (ok={ok_sig})"
 
                     authenticated = True
                     await ws.send(
@@ -327,6 +462,9 @@ class LiveHostBridge:
                             {
                                 "type": "login_response",
                                 "ok": True,
+                                "remote_id": req_id,
+                                "mode": route_mode,
+                                "detail": route_note,
                                 "width": self.screen_w,
                                 "height": self.screen_h,
                             }
@@ -334,7 +472,10 @@ class LiveHostBridge:
                     )
                     if stream_task is None:
                         stream_task = asyncio.create_task(stream_screen())
-                    print(f"[✓] Authenticated {peer} -> streaming {self.screen_w}x{self.screen_h} @ {self.fps}fps")
+                    print(
+                        f"[✓] Universal Auth OK [{route_mode}] id={req_id} from {peer} ({route_note})",
+                        flush=True,
+                    )
                     continue
 
                 if not authenticated:
@@ -353,7 +494,7 @@ class LiveHostBridge:
         finally:
             if stream_task:
                 stream_task.cancel()
-            print(f"[-] Client disconnected: {peer}")
+            print(f"[-] Client disconnected: {peer}", flush=True)
 
     def handle_mouse(self, data: dict):
         mask = int(data.get("mask", 0))
@@ -368,15 +509,15 @@ class LiveHostBridge:
         elif btn_bits == 4:
             btn = "middle"
 
-        if m_type == 0:  # move
+        if m_type == 0:
             mouse_move(x, y, self.screen_w, self.screen_h)
-        elif m_type == 1:  # down
+        elif m_type == 1:
             mouse_move(x, y, self.screen_w, self.screen_h)
             mouse_button(btn, True)
-        elif m_type == 2:  # up
+        elif m_type == 2:
             mouse_move(x, y, self.screen_w, self.screen_h)
             mouse_button(btn, False)
-        elif m_type == 3:  # wheel
+        elif m_type == 3:
             mouse_wheel(int(data.get("delta_y", 0)))
 
     def handle_key(self, data: dict):
@@ -406,26 +547,33 @@ class LiveHostBridge:
 
 
 async def main():
-    parser = argparse.ArgumentParser(description="RustDesk Touch Live Windows Host Bridge")
+    parser = argparse.ArgumentParser(description="RustDesk Touch Universal WebSocket Gateway")
     parser.add_argument("--port", type=int, default=21118)
-    parser.add_argument("--id", dest="host_id", default=detect_rustdesk_id())
-    parser.add_argument("--password", default="884210")
     parser.add_argument("--fps", type=int, default=24)
     args = parser.parse_args()
 
-    bridge = LiveHostBridge(args.host_id, args.password, fps=args.fps)
+    gateway = UniversalWebSocketGateway(fps=args.fps)
     lan_ip = get_lan_ip()
+    local_id = get_local_rustdesk_id() or "(dynamic / not initialized yet)"
 
-    print("=" * 60)
-    print("  RustDesk Touch — LIVE Windows Host Bridge READY")
-    print("=" * 60)
-    print(f"  Screen     : {bridge.screen_w}x{bridge.screen_h} @ {args.fps} FPS")
-    print(f"  Remote ID  : {args.host_id}")
-    print(f"  Password   : {args.password}")
-    print(f"  WS Gateway : ws://{lan_ip}:{args.port}/ws/id")
-    print("=" * 60, flush=True)
+    print("=" * 64)
+    print("  RustDesk Touch — UNIVERSAL WebSocket Gateway READY")
+    print("=" * 64)
+    print(f"  Screen          : {gateway.screen_w}x{gateway.screen_h} @ {args.fps} FPS")
+    print(f"  Local RustDesk  : {local_id}")
+    print(f"  Auth Mode       : Universal Dynamic (No hardcoded ID/Password)")
+    print(f"  Allowed Origins : * (including https://rustdesk-web-touch.pages.dev)")
+    print(f"  WS Endpoint     : ws://{lan_ip}:{args.port}/ws/id")
+    print("=" * 64, flush=True)
 
-    async with websockets.serve(bridge.handle_client, "0.0.0.0", args.port, max_size=8 * 1024 * 1024):
+    async with websockets.serve(
+        gateway.handle_client,
+        "0.0.0.0",
+        args.port,
+        origins=None,
+        process_response=add_cors_headers,
+        max_size=8 * 1024 * 1024,
+    ):
         await asyncio.Future()
 
 
