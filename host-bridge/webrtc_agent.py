@@ -409,7 +409,8 @@ class WebRTCHostAgent:
         client_id = str(msg.get("fromClientId") or "default")
 
         if mtype == "client_left":
-            await self.close_peer(client_id)
+            # Keep active WebRTC P2P session alive after signaling socket closes;
+            # pc.on("connectionstatechange") handles actual P2P disconnects.
             return
 
         if mtype == "auth_offer":
