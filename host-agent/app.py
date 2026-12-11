@@ -845,7 +845,7 @@ class TouchDeskHostApp:
         # Footer URL hint
         tk.Label(
             outer,
-            text="Connect from: rustdesk-web-touch.pages.dev",
+            text="Connect from: touchdesk.pages.dev",
             bg="#F6F6F4",
             fg="#8A8A85",
             font=("Segoe UI", 8),

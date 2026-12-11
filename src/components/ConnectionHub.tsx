@@ -97,7 +97,7 @@ export const ConnectionHub: React.FC<ConnectionHubProps> = ({
               <Monitor size={18} strokeWidth={2} />
             </div>
             <div>
-              <h1 className="hub-title">RustDesk Touch</h1>
+              <h1 className="hub-title">TouchDesk</h1>
               <p className="hub-subtitle">รีโมตคอมสำหรับ iPad และมือถือ</p>
             </div>
           </div>

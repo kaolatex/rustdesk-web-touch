@@ -1,6 +1,6 @@
 {
-  "name": "RustDesk Touch Web",
-  "short_name": "RustDesk Touch",
+  "name": "TouchDesk",
+  "short_name": "TouchDesk",
   "description": "Universal RustDesk Web Client optimized for iPad, Tablet, and Mobile touchscreens",
   "start_url": "/",
   "display": "standalone",
