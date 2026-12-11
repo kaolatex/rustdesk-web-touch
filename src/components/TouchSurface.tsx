@@ -59,9 +59,12 @@ export const TouchSurface = forwardRef<TouchSurfaceHandle, TouchSurfaceProps>(
     const stageRef = useRef<HTMLDivElement | null>(null);
 
     const getMediaRect = useCallback(() => {
-      const el = isDemo ? canvasRef.current : videoRef.current;
-      return el?.getBoundingClientRect() ?? null;
-    }, [isDemo]);
+      const c = canvasRef.current;
+      const v = videoRef.current;
+      if (c && c.style.display !== 'none') return c.getBoundingClientRect();
+      if (v && v.style.display !== 'none') return v.getBoundingClientRect();
+      return (c ?? v)?.getBoundingClientRect() ?? null;
+    }, []);
 
     // Remote coordinate cursor state (0..remoteWidth, 0..remoteHeight)
     const cursorRef = useRef({ x: remoteWidth / 2, y: remoteHeight / 2 });
@@ -377,22 +380,22 @@ export const TouchSurface = forwardRef<TouchSurfaceHandle, TouchSurfaceProps>(
         onWheel={handleWheel}
         onContextMenu={(e) => e.preventDefault()}
       >
-        {isDemo ? (
-          <canvas
-            ref={canvasRef}
-            className={`remote-canvas fit-${fitMode}`}
-            width={remoteWidth}
-            height={remoteHeight}
-          />
-        ) : (
-          <video
-            ref={videoRef}
-            className={`remote-canvas fit-${fitMode}`}
-            autoPlay
-            playsInline
-            muted
-          />
-        )}
+        {/* Always keep both canvas (for 0ms WebCodecs & Sandbox) and video (fallback) mounted */}
+        <canvas
+          ref={canvasRef}
+          className={`remote-canvas fit-${fitMode}`}
+          style={{ display: isDemo ? 'block' : 'none' }}
+          width={remoteWidth}
+          height={remoteHeight}
+        />
+        <video
+          ref={videoRef}
+          className={`remote-canvas fit-${fitMode}`}
+          style={{ display: isDemo ? 'none' : 'block' }}
+          autoPlay
+          playsInline
+          muted
+        />
 
         {/* Always-visible Virtual Cursor in Trackpad Mode */}
         {mouseMode === 'trackpad' && (

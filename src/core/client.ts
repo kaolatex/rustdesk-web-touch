@@ -36,6 +36,13 @@ export class RustDeskWebClient {
   private pc: RTCPeerConnection | null = null;
   private dc: RTCDataChannel | null = null;
   private dcFast: RTCDataChannel | null = null;
+  private dcVideo: RTCDataChannel | null = null;
+  private videoDecoder: VideoDecoder | null = null;
+  private configuredCodec = '';
+  private configuredW = 0;
+  private configuredH = 0;
+  private chunkTs = 0;
+  private activeWebCodecs = false;
 
   private canvas: HTMLCanvasElement | null = null;
   private ctx: CanvasRenderingContext2D | null = null;
@@ -146,6 +153,18 @@ export class RustDeskWebClient {
         if (typeof msg.width === 'number' && typeof msg.height === 'number') {
           this.remoteWidth = msg.width;
           this.remoteHeight = msg.height;
+          if (this.canvas) {
+            this.canvas.width = msg.width;
+            this.canvas.height = msg.height;
+          }
+        }
+        this.activeWebCodecs = Boolean(msg.webcodecs);
+        if (this.activeWebCodecs) {
+          if (this.canvas) this.canvas.style.display = 'block';
+          if (this.video) this.video.style.display = 'none';
+        } else {
+          if (this.canvas) this.canvas.style.display = 'none';
+          if (this.video) this.video.style.display = 'block';
         }
         this.callbacks.onPhaseChange('authenticating', 'กำลังจับคู่เส้นทาง P2P UDP...');
         // Prioritize IPv4 private LAN host candidates (192.168.x.x / 10.x.x.x) over IPv6/srflx
@@ -204,6 +223,19 @@ export class RustDeskWebClient {
     // Unordered, 0-retransmit UDP-speed DataChannel for mouse moves & ping (zero HoL blocking!)
     const dcFast = pc.createDataChannel('fast', { ordered: false, maxRetransmits: 0 });
     this.dcFast = dcFast;
+
+    // 0ms WebCodecs H.264 Annex-B binary DataChannel (bypasses 150-300ms browser <video> jitter buffer!)
+    const canUseWebCodecs = typeof VideoDecoder !== 'undefined';
+    if (canUseWebCodecs) {
+      const dcVideo = pc.createDataChannel('video', { ordered: true });
+      dcVideo.binaryType = 'arraybuffer';
+      dcVideo.onmessage = (ev) => {
+        if (ev.data instanceof ArrayBuffer) {
+          this.handleAnnexBFrame(ev.data);
+        }
+      };
+      this.dcVideo = dcVideo;
+    }
 
     dc.onopen = () => {
       this.callbacks.onPhaseChange('connected');
@@ -308,9 +340,114 @@ export class RustDeskWebClient {
       JSON.stringify({
         type: 'auth_offer',
         password,
+        webcodecs: canUseWebCodecs,
         sdp: pc.localDescription?.sdp ?? offer.sdp,
       })
     );
+  }
+
+  private extractAvcCodec(nalu: Uint8Array): string {
+    for (let i = 0; i + 7 < Math.min(nalu.length, 64); i++) {
+      if (nalu[i] === 0 && nalu[i + 1] === 0) {
+        let spsOffset = -1;
+        if (nalu[i + 2] === 1 && (nalu[i + 3] & 0x1f) === 7) spsOffset = i + 4;
+        else if (nalu[i + 2] === 0 && nalu[i + 3] === 1 && (nalu[i + 4] & 0x1f) === 7)
+          spsOffset = i + 5;
+        if (spsOffset > 0 && spsOffset + 2 < nalu.length) {
+          const hex = Array.from(nalu.subarray(spsOffset, spsOffset + 3))
+            .map((b) => b.toString(16).padStart(2, '0'))
+            .join('');
+          return `avc1.${hex}`;
+        }
+      }
+    }
+    return 'avc1.42c028';
+  }
+
+  private handleAnnexBFrame(buf: ArrayBuffer) {
+    if (buf.byteLength <= 5 || this.closed) return;
+    const view = new Uint8Array(buf);
+    const isKey = view[0] === 1;
+    const w = (view[1] << 8) | view[2];
+    const h = (view[3] << 8) | view[4];
+    const payload = view.subarray(5);
+
+    if (w > 0 && h > 0 && (w !== this.remoteWidth || h !== this.remoteHeight)) {
+      this.remoteWidth = w;
+      this.remoteHeight = h;
+      if (this.canvas) {
+        this.canvas.width = w;
+        this.canvas.height = h;
+      }
+    }
+
+    if (isKey) {
+      const codec = this.extractAvcCodec(payload);
+      if (
+        !this.videoDecoder ||
+        this.videoDecoder.state === 'closed' ||
+        codec !== this.configuredCodec ||
+        w !== this.configuredW ||
+        h !== this.configuredH
+      ) {
+        try {
+          if (this.videoDecoder && this.videoDecoder.state !== 'closed') {
+            this.videoDecoder.close();
+          }
+        } catch {
+          // ignore
+        }
+        this.videoDecoder = new VideoDecoder({
+          output: (frame) => {
+            if (this.ctx && this.canvas) {
+              if (this.canvas.width !== frame.displayWidth || this.canvas.height !== frame.displayHeight) {
+                this.canvas.width = frame.displayWidth;
+                this.canvas.height = frame.displayHeight;
+                this.remoteWidth = frame.displayWidth;
+                this.remoteHeight = frame.displayHeight;
+              }
+              this.ctx.drawImage(frame, 0, 0);
+              this.frameCounter++;
+            }
+            frame.close();
+          },
+          error: () => {
+            this.configuredCodec = '';
+            if (this.dc && this.dc.readyState === 'open') {
+              this.dc.send('{"type":"request_keyframe"}');
+            }
+          },
+        });
+        this.videoDecoder.configure({
+          codec,
+          optimizeForLatency: true,
+        });
+        this.configuredCodec = codec;
+        this.configuredW = w;
+        this.configuredH = h;
+      }
+    }
+
+    if (!this.videoDecoder || this.videoDecoder.state !== 'configured') {
+      if (!isKey && this.dc && this.dc.readyState === 'open') {
+        this.dc.send('{"type":"request_keyframe"}');
+      }
+      return;
+    }
+
+    try {
+      this.videoDecoder.decode(
+        new EncodedVideoChunk({
+          type: isKey ? 'key' : 'delta',
+          timestamp: this.chunkTs++ * 33333,
+          data: payload,
+        })
+      );
+    } catch {
+      if (this.dc && this.dc.readyState === 'open') {
+        this.dc.send('{"type":"request_keyframe"}');
+      }
+    }
   }
 
   private startDemoSession() {
@@ -345,7 +482,7 @@ export class RustDeskWebClient {
       let fps = this.frameCounter;
       this.frameCounter = 0;
 
-      if (!this.isDemo && this.video) {
+      if (!this.isDemo && !this.activeWebCodecs && this.video) {
         if (this.video.videoWidth > 0 && this.video.videoHeight > 0) {
           this.remoteWidth = this.video.videoWidth;
           this.remoteHeight = this.video.videoHeight;
@@ -484,6 +621,24 @@ export class RustDeskWebClient {
 
   private cleanupWebRTC() {
     this.hasKernelRtt = false;
+    this.activeWebCodecs = false;
+    this.configuredCodec = '';
+    if (this.videoDecoder) {
+      try {
+        if (this.videoDecoder.state !== 'closed') this.videoDecoder.close();
+      } catch {
+        // ignore
+      }
+      this.videoDecoder = null;
+    }
+    if (this.dcVideo) {
+      try {
+        this.dcVideo.close();
+      } catch {
+        // ignore
+      }
+      this.dcVideo = null;
+    }
     if (this.dcFast) {
       try {
         this.dcFast.close();

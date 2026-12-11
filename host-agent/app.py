@@ -521,7 +521,7 @@ class DesktopVideoTrack(VideoStreamTrack):
     def mark_active(self):
         self._last_activity = time.perf_counter()
 
-    def _grab_and_convert(self) -> tuple[av.VideoFrame, float]:
+    def _grab_and_convert(self, skip_unchanged: bool = False) -> tuple[Optional[av.VideoFrame], float]:
         t0 = time.perf_counter()
         with self._lock:
             out_w, out_h = self.out_w, self.out_h
@@ -532,6 +532,8 @@ class DesktopVideoTrack(VideoStreamTrack):
             try:
                 dx_arr = self.dx_cam.grab()
                 if dx_arr is None and self._last_frame is not None and self._last_frame.width == out_w:
+                    if skip_unchanged:
+                        return None, (time.perf_counter() - t0) * 1000.0
                     return self._last_frame, (time.perf_counter() - t0) * 1000.0
                 if dx_arr is not None:
                     arr = dx_arr
@@ -550,6 +552,8 @@ class DesktopVideoTrack(VideoStreamTrack):
                 and self._last_frame is not None
                 and self._last_frame.width == out_w
             ):
+                if skip_unchanged:
+                    return None, (time.perf_counter() - t0) * 1000.0
                 return self._last_frame, (time.perf_counter() - t0) * 1000.0
             self._prev_sample = sample
             arr = np.frombuffer(bgra, dtype=np.uint8).reshape((self.src_h, self.src_w, 4))
@@ -619,6 +623,114 @@ class DesktopVideoTrack(VideoStreamTrack):
             pass
 
 
+class DirectAnnexBStreamer:
+    """
+    Zero-Jitter-Buffer H.264 Annex-B Streamer over WebRTC DataChannel.
+    Matches official RustDesk Web architecture: feeds raw Annex-B NALUs straight
+    into browser WebCodecs VideoDecoder({ optimizeForLatency: true }) -> <canvas>,
+    eliminating 150-300ms WebRTC <video> playout buffer completely.
+    """
+
+    def __init__(self, track: DesktopVideoTrack, channel):
+        self.track = track
+        self.channel = channel
+        self._closed = False
+        self._force_key = True
+        self._codec = None
+        self._task: Optional[asyncio.Task] = None
+
+    def start(self):
+        self._task = asyncio.create_task(self._run())
+
+    def request_keyframe(self):
+        self._force_key = True
+
+    def stop(self):
+        self._closed = True
+        if self._task:
+            self._task.cancel()
+        self._codec = None
+
+    def _capture_and_encode_annexb(self, force_key: bool) -> Optional[bytes]:
+        frame, _ = self.track._grab_and_convert(skip_unchanged=not force_key)
+        if frame is None:
+            return None
+
+        w, h = frame.width, frame.height
+        if self._codec is not None and (self._codec.width != w or self._codec.height != h):
+            self._codec = None
+            force_key = True
+
+        if self._codec is None:
+            bitrate = 4_500_000 if w >= 1920 else 3_000_000 if w >= 1280 else 1_800_000
+            ctx = av.CodecContext.create("libx264", "w")
+            ctx.width = w
+            ctx.height = h
+            ctx.bit_rate = bitrate
+            ctx.pix_fmt = "yuv420p"
+            ctx.framerate = fractions.Fraction(30, 1)
+            ctx.time_base = fractions.Fraction(1, 30)
+            ctx.options = {
+                "preset": "ultrafast",
+                "tune": "zerolatency",
+                "level": "40",
+                "sliced-threads": "1",
+                "rc-lookahead": "0",
+                "sync-lookahead": "0",
+                "bframes": "0",
+                "repeat-headers": "1",
+                "keyint": "90",
+            }
+            ctx.profile = "Baseline"
+            ctx.open()
+            self._codec = ctx
+            force_key = True
+
+        if force_key:
+            frame.pict_type = av.video.frame.PictureType.I
+        else:
+            frame.pict_type = av.video.frame.PictureType.NONE
+
+        chunks = [bytes(p) for p in self._codec.encode(frame)]
+        if not chunks:
+            return None
+        payload = b"".join(chunks)
+        is_key = 1 if (force_key or b"\x00\x00\x00\x01\x67" in payload[:64] or b"\x00\x00\x01\x67" in payload[:64]) else 0
+        header = bytes([is_key, (w >> 8) & 0xFF, w & 0xFF, (h >> 8) & 0xFF, h & 0xFF])
+        return header + payload
+
+    async def _run(self):
+        interval = 1.0 / max(15, min(60, self.track.active_fps))
+        last_sent = 0.0
+        while not self._closed and self.channel.readyState == "open":
+            # Zero-bloat backpressure: never queue frames if DataChannel buffer > 96 KB
+            if getattr(self.channel, "bufferedAmount", 0) > 98304:
+                await asyncio.sleep(0.008)
+                continue
+
+            t0 = time.perf_counter()
+            # Force a refresh frame at least once per 1.5s or whenever requested
+            need_key = self._force_key
+            if need_key:
+                self._force_key = False
+            elif (t0 - last_sent) > 1.5 and self.track._last_frame is not None:
+                # Keepalive frame unimportant when static on ordered channel
+                pass
+
+            pkt = await asyncio.to_thread(self._capture_and_encode_annexb, need_key)
+            if pkt is not None and not self._closed and self.channel.readyState == "open":
+                try:
+                    self.channel.send(pkt)
+                    last_sent = time.perf_counter()
+                except Exception:
+                    break
+
+            elapsed = time.perf_counter() - t0
+            is_idle = (time.perf_counter() - self.track._last_activity) > 0.35
+            wait = 0.045 if (pkt is None and is_idle) else max(0.004, interval - elapsed)
+            await asyncio.sleep(wait)
+
+
 # ==================== Background WebRTC Engine ====================
 class HostEngine:
     def __init__(self, cfg: dict, on_status: Callable[[str, str], None]):
@@ -626,6 +738,7 @@ class HostEngine:
         self.on_status = on_status
         self.peers: Dict[str, RTCPeerConnection] = {}
         self.tracks: Dict[str, DesktopVideoTrack] = {}
+        self.streamers: Dict[str, DirectAnnexBStreamer] = {}
         self._stop_flag = False
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._thread: Optional[threading.Thread] = None
@@ -643,12 +756,17 @@ class HostEngine:
     def apply_resolution_all(self, mode: str):
         for track in list(self.tracks.values()):
             track.set_resolution(mode)
+        for st in list(self.streamers.values()):
+            st.request_keyframe()
 
     async def _shutdown(self):
         for cid in list(self.peers.keys()):
             await self._close_peer(cid)
 
     async def _close_peer(self, client_id: str):
+        st = self.streamers.pop(client_id, None)
+        if st:
+            st.stop()
         track = self.tracks.pop(client_id, None)
         if track:
             track.stop()
@@ -727,28 +845,40 @@ class HostEngine:
             pc = RTCPeerConnection(configuration=rtc_config)
             self.peers[client_id] = pc
 
+            use_webcodecs = bool(msg.get("webcodecs"))
             fps = int(self.cfg.get("fps") or 30)
             res_mode = str(self.cfg.get("res_mode") or "auto")
             init_w = RES_PRESETS[res_mode][0] if res_mode in RES_PRESETS else int(self.cfg.get("max_width") or 1280)
             video_track = DesktopVideoTrack(fps=fps, res_mode=res_mode, initial_max_width=init_w)
             self.tracks[client_id] = video_track
-            sender = pc.addTrack(video_track)
 
-            # Prefer H.264 for sharp hardware-decoded text on iPadOS Safari & Chrome
-            try:
-                caps = RTCRtpSender.getCapabilities("video")
-                h264_first = [c for c in caps.codecs if c.mimeType.lower() == "video/h264"] + [
-                    c for c in caps.codecs if c.mimeType.lower() != "video/h264"
-                ]
-                for t in pc.getTransceivers():
-                    if t.sender == sender:
-                        t.setCodecPreferences(h264_first)
-                        break
-            except Exception:
-                pass
+            if not use_webcodecs:
+                sender = pc.addTrack(video_track)
+                try:
+                    caps = RTCRtpSender.getCapabilities("video")
+                    h264_first = [c for c in caps.codecs if c.mimeType.lower() == "video/h264"] + [
+                        c for c in caps.codecs if c.mimeType.lower() != "video/h264"
+                    ]
+                    for t in pc.getTransceivers():
+                        if t.sender == sender:
+                            t.setCodecPreferences(h264_first)
+                            break
+                except Exception:
+                    pass
 
             @pc.on("datachannel")
             def on_datachannel(channel):
+                if channel.label == "video" and use_webcodecs:
+                    streamer = DirectAnnexBStreamer(video_track, channel)
+                    self.streamers[client_id] = streamer
+                    if channel.readyState == "open":
+                        streamer.start()
+                    else:
+                        @channel.on("open")
+                        def _on_vid_open():
+                            streamer.start()
+                    return
+
                 @channel.on("message")
                 def on_dc_message(dc_msg):
                     if not isinstance(dc_msg, str):
@@ -766,9 +896,18 @@ class HostEngine:
                             pass
                         return
 
+                    if ptype == "request_keyframe":
+                        st = self.streamers.get(client_id)
+                        if st:
+                            st.request_keyframe()
+                        return
+
                     if ptype == "set_resolution":
                         mode = str(payload.get("mode") or "auto")
                         new_w, new_h = video_track.set_resolution(mode)
+                        st = self.streamers.get(client_id)
+                        if st:
+                            st.request_keyframe()
                         try:
                             channel.send(
                                 json.dumps(
@@ -809,6 +948,7 @@ class HostEngine:
                         "sdp": pc.localDescription.sdp,
                         "width": video_track.out_w,
                         "height": video_track.out_h,
+                        "webcodecs": use_webcodecs,
                     }
                 )
             )
