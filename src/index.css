@@ -533,15 +533,15 @@ input {
 
 .session-topbar {
   position: fixed;
-  top: max(12px, env(safe-area-inset-top));
+  top: max(10px, env(safe-area-inset-top));
   left: 50%;
   transform: translateX(-50%);
   z-index: 30;
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  height: 32px;
-  padding: 0 14px;
+  height: 30px;
+  padding: 0 13px;
   border-radius: 999px;
   background: rgba(20, 20, 19, 0.78);
   backdrop-filter: blur(16px);
@@ -551,7 +551,21 @@ input {
   font-size: 12px;
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
-  pointer-events: none;
+  cursor: pointer;
+  pointer-events: auto;
+  transition: opacity 0.15s var(--ease), padding 0.15s var(--ease);
+}
+
+.session-topbar.collapsed {
+  height: 24px;
+  padding: 0 9px;
+  gap: 5px;
+  font-size: 11px;
+  opacity: 0.65;
+}
+
+.session-topbar.collapsed:hover {
+  opacity: 1;
 }
 
 .session-topbar .live-dot {

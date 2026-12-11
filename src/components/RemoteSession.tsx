@@ -43,6 +43,7 @@ export const RemoteSession: React.FC<RemoteSessionProps> = ({
   const [resolutionMode, setResolutionMode] = useState<ResolutionMode>('auto');
   const [nativeKbActive, setNativeKbActive] = useState(false);
   const [virtualKbOpen, setVirtualKbOpen] = useState(false);
+  const [topbarCollapsed, setTopbarCollapsed] = useState(false);
 
   const [toast, setToast] = useState<string | null>(null);
   const toastTimer = useRef<number | null>(null);
@@ -179,29 +180,49 @@ export const RemoteSession: React.FC<RemoteSessionProps> = ({
 
   return (
     <div className="session-root">
-      {/* Minimal Status Pill */}
-      <div className="session-topbar">
+      {/* Collapsible Minimal Status Pill (tap to collapse/expand without stealing keyboard focus) */}
+      <button
+        type="button"
+        className={`session-topbar ${topbarCollapsed ? 'collapsed' : ''}`}
+        title={topbarCollapsed ? 'แตะเพื่อขยายแถบสถานะ' : 'แตะเพื่อพับแถบสถานะ'}
+        onTouchStart={(e) => e.stopPropagation()}
+        onMouseDown={(e) => {
+          e.stopPropagation();
+          e.preventDefault();
+        }}
+        onPointerDown={(e) => {
+          e.stopPropagation();
+          e.preventDefault();
+        }}
+        onClick={() => setTopbarCollapsed((v) => !v)}
+      >
         <span className="live-dot" />
-        <span>
-          {params.demoMode
-            ? 'SANDBOX'
-            : params.alias || formatRemoteId(params.remoteId)}
-        </span>
-        <span style={{ opacity: 0.45 }}>•</span>
-        <span>
-          {stats.remoteWidth}×{stats.remoteHeight}
-        </span>
-        <span style={{ opacity: 0.45 }}>•</span>
-        <span>{stats.fps} fps</span>
-        <span style={{ opacity: 0.45 }}>•</span>
-        <span>{stats.latencyMs} ms</span>
-        {!params.demoMode && (
+        {topbarCollapsed ? (
+          <span>{stats.latencyMs}ms</span>
+        ) : (
           <>
+            <span>
+              {params.demoMode
+                ? 'SANDBOX'
+                : params.alias || formatRemoteId(params.remoteId)}
+            </span>
             <span style={{ opacity: 0.45 }}>•</span>
-            <span>{stats.serverLabel}</span>
+            <span>
+              {stats.remoteWidth}×{stats.remoteHeight}
+            </span>
+            <span style={{ opacity: 0.45 }}>•</span>
+            <span>{stats.fps} fps</span>
+            <span style={{ opacity: 0.45 }}>•</span>
+            <span>{stats.latencyMs} ms</span>
+            {!params.demoMode && (
+              <>
+                <span style={{ opacity: 0.45 }}>•</span>
+                <span>{stats.serverLabel}</span>
+              </>
+            )}
           </>
         )}
-      </div>
+      </button>
 
       {/* Gesture Toast */}
       {toast && <div className="gesture-toast">{toast}</div>}
