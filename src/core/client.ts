@@ -364,38 +364,57 @@ export class RustDeskWebClient {
           : null;
 
       if (!this.isDemo && this.pc) {
-        // Read kernel-level WebRTC ICE RTT & selected route (IPv4 LAN / IPv6 / NAT)
+        // Read kernel-level WebRTC ICE RTT & selected route from the ACTIVE nominated pair only
         void this.pc.getStats().then((report) => {
           const candidates = new Map<string, { address?: string; candidateType?: string }>();
+          let selectedPairId: string | null = null;
           report.forEach((stat) => {
             if (stat.type === 'remote-candidate') {
               candidates.set(stat.id, {
                 address: stat.address || stat.ip,
                 candidateType: stat.candidateType,
               });
+            } else if (stat.type === 'transport' && stat.selectedCandidatePairId) {
+              selectedPairId = stat.selectedCandidatePairId;
             }
           });
-          report.forEach((stat) => {
-            if (
-              stat.type === 'candidate-pair' &&
-              (stat.nominated || stat.state === 'succeeded') &&
-              typeof stat.currentRoundTripTime === 'number'
-            ) {
-              this.latencyMs = Math.max(0, Math.round(stat.currentRoundTripTime * 1000));
-              const rc = candidates.get(stat.remoteCandidateId);
-              if (rc?.address) {
-                if (rc.candidateType === 'relay') this.routeLabel = 'Relay';
-                else if (rc.address.includes(':')) this.routeLabel = 'IPv6 P2P';
-                else if (
-                  rc.address.startsWith('192.168.') ||
-                  rc.address.startsWith('10.') ||
-                  rc.address.startsWith('172.')
-                )
-                  this.routeLabel = 'LAN P2P';
-                else this.routeLabel = 'NAT P2P';
+
+          let activePair: {
+            currentRoundTripTime?: number;
+            remoteCandidateId?: string;
+          } | null = null;
+
+          if (selectedPairId) {
+            const p = report.get(selectedPairId);
+            if (p && p.type === 'candidate-pair') activePair = p;
+          }
+          if (!activePair) {
+            report.forEach((stat) => {
+              if (stat.type === 'candidate-pair' && stat.nominated) {
+                activePair = stat;
               }
+            });
+          }
+
+          if (activePair) {
+            if (typeof activePair.currentRoundTripTime === 'number') {
+              this.latencyMs = Math.max(0, Math.round(activePair.currentRoundTripTime * 1000));
             }
-          });
+            const rc = activePair.remoteCandidateId
+              ? candidates.get(activePair.remoteCandidateId)
+              : undefined;
+            if (rc?.address) {
+              if (rc.candidateType === 'relay') this.routeLabel = 'Relay';
+              else if (rc.address.includes(':')) this.routeLabel = 'IPv6 P2P';
+              else if (
+                rc.address.startsWith('192.168.') ||
+                rc.address.startsWith('10.') ||
+                rc.address.startsWith('172.')
+              )
+                this.routeLabel = 'LAN P2P';
+              else this.routeLabel = 'NAT P2P';
+            }
+          }
         });
       }
 
