@@ -5,6 +5,7 @@ node_modules/
 dist/
 host-agent/build/
 host-agent/dist/
+host-agent/dist-release/
 host-agent/*.spec
 
 # Logs
