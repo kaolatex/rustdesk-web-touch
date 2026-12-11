@@ -2,6 +2,8 @@ export type MouseMode = 'trackpad' | 'direct';
 
 export type FitMode = 'contain' | 'cover' | 'native';
 
+export type ResolutionMode = 'auto' | '1080p' | '720p' | '540p';
+
 export type QualityPreset = 'auto' | 'high' | 'balanced' | 'low';
 
 export type ConnectionPhase =

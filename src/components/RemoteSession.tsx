@@ -7,6 +7,7 @@ import type {
   MouseInputPacket,
   MouseMode,
   RemoteSessionStats,
+  ResolutionMode,
 } from '../types/rustdesk';
 import { RustDeskWebClient } from '../core/client';
 import { TouchSurface, type TouchSurfaceHandle } from './TouchSurface';
@@ -39,6 +40,7 @@ export const RemoteSession: React.FC<RemoteSessionProps> = ({
 
   const [mouseMode, setMouseMode] = useState<MouseMode>('trackpad');
   const [fitMode, setFitMode] = useState<FitMode>('contain');
+  const [resolutionMode, setResolutionMode] = useState<ResolutionMode>('auto');
   const [nativeKbActive, setNativeKbActive] = useState(false);
   const [virtualKbOpen, setVirtualKbOpen] = useState(false);
 
@@ -161,6 +163,20 @@ export const RemoteSession: React.FC<RemoteSessionProps> = ({
     });
   };
 
+  const handleCycleResolution = () => {
+    const order: ResolutionMode[] = ['auto', '1080p', '720p', '540p'];
+    setResolutionMode((prev) => {
+      const next = order[(order.indexOf(prev) + 1) % order.length];
+      clientRef.current?.setResolution(next);
+      showToast(
+        next === 'auto'
+          ? 'Resolution: Auto (ปรับอัตโนมัติ)'
+          : `Resolution: ${next}`
+      );
+      return next;
+    });
+  };
+
   return (
     <div className="session-root">
       {/* Minimal Status Pill */}
@@ -216,6 +232,7 @@ export const RemoteSession: React.FC<RemoteSessionProps> = ({
           <FloatingDock
             mouseMode={mouseMode}
             fitMode={fitMode}
+            resolutionMode={resolutionMode}
             nativeKeyboardActive={nativeKbActive}
             virtualKeyboardOpen={virtualKbOpen}
             onToggleMouseMode={handleToggleMouseMode}
@@ -224,6 +241,7 @@ export const RemoteSession: React.FC<RemoteSessionProps> = ({
             onToggleNativeKeyboard={handleToggleNativeKeyboard}
             onToggleVirtualKeyboard={() => setVirtualKbOpen((v) => !v)}
             onCycleFitMode={handleCycleFitMode}
+            onCycleResolution={handleCycleResolution}
             onDisconnect={onDisconnect}
           />
         </>

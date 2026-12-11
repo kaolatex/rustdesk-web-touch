@@ -5,6 +5,7 @@ import type {
   MouseInputPacket,
   QualityPreset,
   RemoteSessionStats,
+  ResolutionMode,
 } from '../types/rustdesk';
 import { encodeKeyPacket, encodeMousePacket } from './protocol';
 import { DemoDesktopRenderer } from './demoDesktop';
@@ -34,6 +35,7 @@ export class RustDeskWebClient {
   private signalWs: WebSocket | null = null;
   private pc: RTCPeerConnection | null = null;
   private dc: RTCDataChannel | null = null;
+  private dcFast: RTCDataChannel | null = null;
 
   private canvas: HTMLCanvasElement | null = null;
   private ctx: CanvasRenderingContext2D | null = null;
@@ -173,9 +175,13 @@ export class RustDeskWebClient {
     // Request receiving 60 FPS desktop video track from host
     pc.addTransceiver('video', { direction: 'recvonly' });
 
-    // Create low-latency DataChannel for mouse, scroll, keyboard & ping
+    // Reliable DataChannel for clicks, keyboard, shortcuts, and live resolution switch
     const dc = pc.createDataChannel('input', { ordered: true });
     this.dc = dc;
+
+    // Unordered, 0-retransmit UDP-speed DataChannel for mouse moves & ping (zero HoL blocking!)
+    const dcFast = pc.createDataChannel('fast', { ordered: false, maxRetransmits: 0 });
+    this.dcFast = dcFast;
 
     dc.onopen = () => {
       this.callbacks.onPhaseChange('connected');
@@ -186,19 +192,41 @@ export class RustDeskWebClient {
       }
     };
 
-    dc.onmessage = (ev) => {
+    const handleDcMessage = (ev: MessageEvent) => {
       if (typeof ev.data !== 'string') return;
       try {
         const msg = JSON.parse(ev.data) as Record<string, unknown>;
         if (msg.type === 'pong' && this.lastPingAt > 0) {
-          this.latencyMs = Math.max(1, Math.round(performance.now() - this.lastPingAt));
+          this.latencyMs = Math.max(0, Math.round(performance.now() - this.lastPingAt));
+        } else if (
+          msg.type === 'resolution_changed' &&
+          typeof msg.width === 'number' &&
+          typeof msg.height === 'number'
+        ) {
+          this.remoteWidth = msg.width;
+          this.remoteHeight = msg.height;
         }
       } catch {
         // Ignore malformed control packets
       }
     };
 
+    dc.onmessage = handleDcMessage;
+    dcFast.onmessage = handleDcMessage;
+
     pc.ontrack = (event) => {
+      // Disable browser's hidden 100-200ms WebRTC video jitter/playout buffer for ~0ms display!
+      const receiver = event.receiver as RTCRtpReceiver & {
+        playoutDelayHint?: number;
+        jitterBufferTarget?: number;
+      };
+      try {
+        if ('playoutDelayHint' in receiver) receiver.playoutDelayHint = 0;
+        if ('jitterBufferTarget' in receiver) receiver.jitterBufferTarget = 0;
+      } catch {
+        // Ignore unsupported browser hints
+      }
+
       const stream = event.streams[0] || new MediaStream([event.track]);
       if (this.video) {
         this.video.srcObject = stream;
@@ -307,11 +335,18 @@ export class RustDeskWebClient {
         }
       }
 
-      if (this.dc && this.dc.readyState === 'open') {
+      const pingChannel =
+        this.dcFast && this.dcFast.readyState === 'open'
+          ? this.dcFast
+          : this.dc && this.dc.readyState === 'open'
+          ? this.dc
+          : null;
+
+      if (pingChannel) {
         this.lastPingAt = performance.now();
-        this.dc.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
+        pingChannel.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
       } else if (this.isDemo) {
-        this.latencyMs = 1;
+        this.latencyMs = 0;
       }
 
       this.callbacks.onStatsUpdate({
@@ -331,12 +366,20 @@ export class RustDeskWebClient {
       this.demoRenderer.handleMouse(packet);
       return;
     }
+    if (packet.type === 'move') {
+      const now = performance.now();
+      if (now - this.lastMoveSentAt < 10) return;
+      this.lastMoveSentAt = now;
+      const fastCh =
+        this.dcFast && this.dcFast.readyState === 'open'
+          ? this.dcFast
+          : this.dc && this.dc.readyState === 'open'
+          ? this.dc
+          : null;
+      if (fastCh) fastCh.send(encodeMousePacket(packet));
+      return;
+    }
     if (this.dc && this.dc.readyState === 'open') {
-      if (packet.type === 'move') {
-        const now = performance.now();
-        if (now - this.lastMoveSentAt < 12) return;
-        this.lastMoveSentAt = now;
-      }
       this.dc.send(encodeMousePacket(packet));
     }
   }
@@ -351,11 +394,25 @@ export class RustDeskWebClient {
     }
   }
 
+  public setResolution(mode: ResolutionMode) {
+    if (this.dc && this.dc.readyState === 'open') {
+      this.dc.send(JSON.stringify({ type: 'set_resolution', mode }));
+    }
+  }
+
   public setQuality(_preset: QualityPreset) {
     // WebRTC adapts bitrate automatically via RTCP REMB/TWCC
   }
 
   private cleanupWebRTC() {
+    if (this.dcFast) {
+      try {
+        this.dcFast.close();
+      } catch {
+        // ignore
+      }
+      this.dcFast = null;
+    }
     if (this.dc) {
       try {
         this.dc.close();

@@ -24,12 +24,12 @@ jobs:
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install numpy av aiortc mss pynput pillow pystray websockets pyinstaller
+          python -m pip install numpy av aiortc mss dxcam comtypes pynput pillow pystray websockets pyinstaller
 
       - name: Build TouchDesk-Host-Win64.exe
         working-directory: host-agent
         run: |
-          python -m PyInstaller --noconfirm --clean --onefile --noconsole --uac-admin --name TouchDesk-Host-Win64 --hidden-import=numpy --collect-all=numpy --collect-all=aiortc --collect-all=aioice --collect-all=pyee --collect-all=av --collect-all=pystray --collect-all=cryptography --collect-all=websockets --collect-all=mss --hidden-import=PIL._tkinter_finder --hidden-import=pystray._win32 app.py
+          python -m PyInstaller --noconfirm --clean --onefile --noconsole --uac-admin --name TouchDesk-Host-Win64 --hidden-import=numpy --collect-all=numpy --collect-all=dxcam --collect-all=comtypes --collect-all=aiortc --collect-all=aioice --collect-all=pyee --collect-all=av --collect-all=pystray --collect-all=cryptography --collect-all=websockets --collect-all=mss --hidden-import=PIL._tkinter_finder --hidden-import=pystray._win32 app.py
 
       - name: Publish GitHub Release with TouchDesk-Host-Win64.exe
         uses: softprops/action-gh-release@v2

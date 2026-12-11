@@ -675,6 +675,9 @@ input {
   align-items: center;
   gap: 4px;
   padding: 6px;
+  max-width: calc(100vw - 16px);
+  overflow-x: auto;
+  scrollbar-width: none;
   border-radius: 16px;
   background: rgba(20, 20, 19, 0.88);
   backdrop-filter: blur(18px);
@@ -683,6 +686,36 @@ input {
   box-shadow: var(--shadow-float);
   touch-action: none;
   user-select: none;
+}
+
+.floating-dock::-webkit-scrollbar {
+  display: none;
+}
+
+.floating-dock-collapsed {
+  position: fixed;
+  z-index: 45;
+  width: 46px;
+  height: 46px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(20, 20, 19, 0.82);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: var(--shadow-float);
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+  transition: transform 0.12s var(--ease), background 0.12s var(--ease);
+}
+
+.floating-dock-collapsed:hover {
+  background: rgba(20, 20, 19, 0.96);
+  transform: scale(1.04);
 }
 
 .dock-drag-handle {
