@@ -713,7 +713,10 @@ class HostEngine:
                 )
                 return
 
-            await self._close_peer(client_id)
+            # Close ALL previous peers/tracks (a browser refresh generates a new clientId,
+            # so closing only `client_id` would leave zombie video encoders burning CPU!)
+            for old_cid in list(self.peers.keys()):
+                await self._close_peer(old_cid)
 
             rtc_config = RTCConfiguration(
                 iceServers=[

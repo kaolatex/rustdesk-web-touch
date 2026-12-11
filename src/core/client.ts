@@ -52,6 +52,7 @@ export class RustDeskWebClient {
   private lastVideoFrames = 0;
   private lastPingAt = 0;
   private latencyMs = 0;
+  private hasKernelRtt = false;
   private routeLabel = 'P2P';
   private isDemo = false;
   private closed = false;
@@ -217,7 +218,7 @@ export class RustDeskWebClient {
       if (typeof ev.data !== 'string') return;
       try {
         const msg = JSON.parse(ev.data) as Record<string, unknown>;
-        if (msg.type === 'pong' && this.lastPingAt > 0) {
+        if (msg.type === 'pong' && this.lastPingAt > 0 && !this.hasKernelRtt) {
           this.latencyMs = Math.max(0, Math.round(performance.now() - this.lastPingAt));
         } else if (
           msg.type === 'resolution_changed' &&
@@ -398,6 +399,7 @@ export class RustDeskWebClient {
 
           if (activePair) {
             if (typeof activePair.currentRoundTripTime === 'number') {
+              this.hasKernelRtt = true;
               this.latencyMs = Math.max(0, Math.round(activePair.currentRoundTripTime * 1000));
             }
             const rc = activePair.remoteCandidateId
@@ -481,6 +483,7 @@ export class RustDeskWebClient {
   }
 
   private cleanupWebRTC() {
+    this.hasKernelRtt = false;
     if (this.dcFast) {
       try {
         this.dcFast.close();
