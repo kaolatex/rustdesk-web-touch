@@ -192,35 +192,38 @@ export const RemoteSession: React.FC<RemoteSessionProps> = ({
         onGestureToast={showToast}
       />
 
-      {/* Hidden Native iPadOS / Android Keyboard Bridge */}
-      <NativeKeyboardBridge
-        ref={nativeKbRef}
-        onKeyPacket={handleKeyPacket}
-        onFocusChange={setNativeKbActive}
-      />
+      {/* Hidden Native iPadOS / Android Keyboard Bridge, Virtual Keyboard & Floating Dock
+          are mounted ONLY after the remote session is connected so they never clutter login/connecting views */}
+      {phase === 'connected' && (
+        <>
+          <NativeKeyboardBridge
+            ref={nativeKbRef}
+            onKeyPacket={handleKeyPacket}
+            onFocusChange={setNativeKbActive}
+          />
 
-      {/* Built-in Shortcut & Full Windows Keyboard Overlay */}
-      <VirtualKeyboardOverlay
-        visible={virtualKbOpen}
-        onClose={() => setVirtualKbOpen(false)}
-        onKeyPacket={handleKeyPacket}
-        onGestureToast={showToast}
-      />
+          <VirtualKeyboardOverlay
+            visible={virtualKbOpen}
+            onClose={() => setVirtualKbOpen(false)}
+            onKeyPacket={handleKeyPacket}
+            onGestureToast={showToast}
+          />
 
-      {/* Draggable Minimalist Floating Control Dock */}
-      <FloatingDock
-        mouseMode={mouseMode}
-        fitMode={fitMode}
-        nativeKeyboardActive={nativeKbActive}
-        virtualKeyboardOpen={virtualKbOpen}
-        onToggleMouseMode={handleToggleMouseMode}
-        onLeftClick={() => surfaceRef.current?.clickAtCursor('left')}
-        onRightClick={() => surfaceRef.current?.clickAtCursor('right')}
-        onToggleNativeKeyboard={handleToggleNativeKeyboard}
-        onToggleVirtualKeyboard={() => setVirtualKbOpen((v) => !v)}
-        onCycleFitMode={handleCycleFitMode}
-        onDisconnect={onDisconnect}
-      />
+          <FloatingDock
+            mouseMode={mouseMode}
+            fitMode={fitMode}
+            nativeKeyboardActive={nativeKbActive}
+            virtualKeyboardOpen={virtualKbOpen}
+            onToggleMouseMode={handleToggleMouseMode}
+            onLeftClick={() => surfaceRef.current?.clickAtCursor('left')}
+            onRightClick={() => surfaceRef.current?.clickAtCursor('right')}
+            onToggleNativeKeyboard={handleToggleNativeKeyboard}
+            onToggleVirtualKeyboard={() => setVirtualKbOpen((v) => !v)}
+            onCycleFitMode={handleCycleFitMode}
+            onDisconnect={onDisconnect}
+          />
+        </>
+      )}
 
       {/* Connecting / Error Overlay */}
       {phase !== 'connected' && (
