@@ -6,7 +6,9 @@ import {
   Keyboard,
   Command,
   Maximize2,
+  HelpCircle,
   Power,
+  X,
 } from 'lucide-react';
 import type { FitMode, MouseMode } from '../types/rustdesk';
 
@@ -39,6 +41,7 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
 }) => {
   const dockRef = useRef<HTMLDivElement | null>(null);
   const [pos, setPos] = useState<{ x: number; y: number }>({ x: 16, y: 72 });
+  const [showGuide, setShowGuide] = useState(false);
   const dragState = useRef<{
     dragging: boolean;
     offsetX: number;
@@ -91,6 +94,7 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
   const fitLabel = fitMode === 'contain' ? 'Fit' : fitMode === 'cover' ? 'Fill' : '1:1';
 
   return (
+    <>
     <div
       ref={dockRef}
       className="floating-dock"
@@ -175,10 +179,20 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
         type="button"
         className="dock-btn"
         onClick={onCycleFitMode}
-        title="Switch Screen Fit (Fit / Fill / 1:1)"
+        title="สลับขนาดหน้าจอ (Fit / Fill / 1:1)"
       >
-        <Maximize2 size={14} />
+        <Maximize2 size={15} />
         <span>{fitLabel}</span>
+      </button>
+
+      {/* Gesture Help Popover */}
+      <button
+        type="button"
+        className={`dock-btn ${showGuide ? 'active' : ''}`}
+        onClick={() => setShowGuide((v) => !v)}
+        title="วิธีใช้คำสั่งนิ้ว"
+      >
+        <HelpCircle size={15} />
       </button>
 
       <div className="dock-divider" />
@@ -188,10 +202,52 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
         type="button"
         className="dock-btn danger"
         onClick={onDisconnect}
-        title="Disconnect Session"
+        title="ตัดการเชื่อมต่อ"
       >
         <Power size={15} />
       </button>
     </div>
+    {showGuide && (
+      <div
+        className="gesture-popover"
+        onTouchStart={(e) => e.stopPropagation()}
+        onMouseDown={(e) => e.stopPropagation()}
+      >
+        <div className="gesture-popover-head">
+          <span>วิธีควบคุมด้วยนิ้ว (Trackpad)</span>
+          <button
+            type="button"
+            className="vkb-tab"
+            onClick={() => setShowGuide(false)}
+            aria-label="ปิดคำแนะนำ"
+          >
+            <X size={13} />
+          </button>
+        </div>
+        <div className="gesture-list">
+          <div>
+            <strong>ลาก 1 นิ้ว</strong>
+            เลื่อนลูกศรเมาส์
+          </div>
+          <div>
+            <strong>แตะ 1 นิ้ว</strong>
+            คลิกซ้าย
+          </div>
+          <div>
+            <strong>แตะ 2 นิ้ว</strong>
+            คลิกขวา
+          </div>
+          <div>
+            <strong>ลาก 2 นิ้วขึ้น-ลง</strong>
+            Scroll หน้าจอ
+          </div>
+          <div style={{ gridColumn: '1 / -1' }}>
+            <strong>แตะ 2 ครั้งแล้วลาก</strong>
+            คลิกค้างลากคลุมดำ / ลากหน้าต่าง
+          </div>
+        </div>
+      </div>
+    )}
+    </>
   );
 };

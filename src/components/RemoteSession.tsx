@@ -241,18 +241,18 @@ export const RemoteSession: React.FC<RemoteSessionProps> = ({
               {phase === 'error' && (
                 <button
                   type="button"
-                  className="btn-primary"
+                  className="btn-connect"
                   onClick={onSwitchToDemo}
                 >
-                  เปิด Interactive Sandbox
+                  เปิดโหมดทดสอบ (Sandbox)
                 </button>
               )}
               <button
                 type="button"
-                className="btn-secondary"
+                className="btn-quiet"
                 onClick={onDisconnect}
               >
-                กลับหน้า Connection Hub
+                กลับหน้าหลัก
               </button>
             </div>
           </div>
