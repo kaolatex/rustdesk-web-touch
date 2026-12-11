@@ -463,6 +463,9 @@ class HostEngine:
 
         if mtype == "auth_offer":
             req_pw = str(msg.get("password") or "")
+            # Always read latest saved password from disk to avoid stale in-memory state
+            latest_cfg = load_or_create_config()
+            self.cfg["password"] = latest_cfg.get("password", self.cfg.get("password", ""))
             current_pw = str(self.cfg.get("password") or "")
             if current_pw and req_pw != current_pw:
                 await ws.send(
@@ -808,7 +811,25 @@ class TouchDeskHostApp:
         self.root.mainloop()
 
 
+def acquire_single_instance_mutex():
+    """Prevent multiple TouchDesk Host instances from fighting over the same Device ID."""
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    mutex = kernel32.CreateMutexW(None, False, "Local\\TouchDeskHostSingleInstance_v1")
+    if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+        user32.MessageBoxW(
+            0,
+            "TouchDesk Host is already running.\nCheck the System Tray icon near the clock.",
+            "TouchDesk Host",
+            0x40,  # MB_ICONINFORMATION
+        )
+        return None
+    return mutex
+
+
 if __name__ == "__main__":
+    _instance_mutex = acquire_single_instance_mutex()
+    if _instance_mutex is None:
+        sys.exit(0)
     try:
         TouchDeskHostApp().run()
     except Exception:
