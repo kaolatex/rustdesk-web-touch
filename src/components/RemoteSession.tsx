@@ -248,6 +248,7 @@ export const RemoteSession: React.FC<RemoteSessionProps> = ({
             onToggleVirtualKeyboard={() => setVirtualKbOpen((v) => !v)}
             onCycleFitMode={handleCycleFitMode}
             onCycleResolution={handleCycleResolution}
+            onPreserveKeyboard={() => nativeKbRef.current?.focus()}
             onDisconnect={onDisconnect}
           />
         </>

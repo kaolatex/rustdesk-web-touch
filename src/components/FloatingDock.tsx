@@ -28,6 +28,7 @@ interface FloatingDockProps {
   onToggleVirtualKeyboard: () => void;
   onCycleFitMode: () => void;
   onCycleResolution: () => void;
+  onPreserveKeyboard?: () => void;
   onDisconnect: () => void;
 }
 
@@ -44,6 +45,7 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
   onToggleVirtualKeyboard,
   onCycleFitMode,
   onCycleResolution,
+  onPreserveKeyboard,
   onDisconnect,
 }) => {
   const dockRef = useRef<HTMLElement | null>(null);
@@ -125,7 +127,14 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
     dragState.current.dragging = false;
     if (expandOnTap && wasTap) {
       setCollapsed(false);
+      if (nativeKeyboardActive) {
+        window.setTimeout(() => onPreserveKeyboard?.(), 20);
+      }
     }
+  };
+
+  const keepFocus = (e: React.MouseEvent | React.PointerEvent) => {
+    e.preventDefault();
   };
 
   const fitLabel = fitMode === 'contain' ? 'Fit' : fitMode === 'cover' ? 'Fill' : '1:1';
@@ -143,7 +152,10 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
           style={{ left: pos.x, top: pos.y }}
           title="ขยายแถบเครื่องมือ (ลากย้ายมุมจอได้)"
           onTouchStart={(e) => e.stopPropagation()}
-          onMouseDown={(e) => e.stopPropagation()}
+          onMouseDown={(e) => {
+            e.stopPropagation();
+            e.preventDefault();
+          }}
           onPointerDown={handleDragStart}
           onPointerMove={handleDragMove}
           onPointerUp={(e) => handleDragEnd(e, true)}
@@ -162,7 +174,10 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
             top: pos.y,
           }}
           onTouchStart={(e) => e.stopPropagation()}
-          onMouseDown={(e) => e.stopPropagation()}
+          onMouseDown={(e) => {
+            e.stopPropagation();
+            e.preventDefault();
+          }}
         >
           {/* Drag Handle */}
           <div
@@ -273,9 +288,15 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
           <button
             type="button"
             className="dock-btn"
+            onMouseDown={keepFocus}
+            onPointerDown={keepFocus}
             onClick={() => {
+              const kbWasOpen = nativeKeyboardActive;
               setShowGuide(false);
               setCollapsed(true);
+              if (kbWasOpen) {
+                window.setTimeout(() => onPreserveKeyboard?.(), 20);
+              }
             }}
             title="พับเก็บแถบเครื่องมือ"
           >
@@ -298,7 +319,10 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
         <div
           className="gesture-popover"
           onTouchStart={(e) => e.stopPropagation()}
-          onMouseDown={(e) => e.stopPropagation()}
+          onMouseDown={(e) => {
+            e.stopPropagation();
+            e.preventDefault();
+          }}
         >
           <div className="gesture-popover-head">
             <span>วิธีควบคุมด้วยนิ้ว (Trackpad)</span>
