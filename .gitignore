@@ -3,6 +3,9 @@ node_modules/
 
 # Build output
 dist/
+host-agent/build/
+host-agent/dist/
+host-agent/*.spec
 
 # Logs
 *.log

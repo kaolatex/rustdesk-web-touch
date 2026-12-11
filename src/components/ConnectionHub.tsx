@@ -7,6 +7,7 @@ import {
   Trash2,
   KeyRound,
   Play,
+  Download,
 } from 'lucide-react';
 import type { ConnectionParams, SavedHost } from '../types/rustdesk';
 import {
@@ -212,6 +213,27 @@ export const ConnectionHub: React.FC<ConnectionHubProps> = ({
             </div>
           </section>
         )}
+
+        {/* Windows Host Agent 1-Click Download Card */}
+        <section className="download-card">
+          <div className="download-head">
+            <div>
+              <div className="download-title">ยังไม่ได้ติดตั้งฝั่งคอมพิวเตอร์?</div>
+              <div className="download-steps">
+                1. โหลดไฟล์ .exe → 2. เปิดโปรแกรม → 3. นำ ID &amp; รหัสผ่านมากรอก
+              </div>
+            </div>
+          </div>
+          <a
+            className="btn-download"
+            href="https://github.com/kaolatex/rustdesk-web-touch/releases/latest/download/TouchDesk-Host-Win64.exe"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            <Download size={15} />
+            <span>ดาวน์โหลดโปรแกรมฝั่งคอม (Windows Host)</span>
+          </a>
+        </section>
 
         <footer className="hub-footer">
           <span>Direct P2P UDP • 60 FPS</span>
