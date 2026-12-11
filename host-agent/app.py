@@ -36,7 +36,18 @@ from aiortc import (
     RTCSessionDescription,
     VideoStreamTrack,
 )
+import aiortc.codecs.h264 as _h264_codec
+import aiortc.codecs.vpx as _vpx_codec
+from aiortc.rtcrtpsender import RTCRtpSender
 from aiortc.sdp import candidate_from_sdp
+
+# Boost WebRTC encoder bitrate from aiortc's blurry 0.5 Mbps default to crisp 6-10 Mbps Full HD
+_h264_codec.DEFAULT_BITRATE = 6_000_000
+_h264_codec.MIN_BITRATE = 2_000_000
+_h264_codec.MAX_BITRATE = 10_000_000
+_vpx_codec.DEFAULT_BITRATE = 6_000_000
+_vpx_codec.MIN_BITRATE = 2_000_000
+_vpx_codec.MAX_BITRATE = 10_000_000
 
 DEFAULT_SIGNAL_URL = "wss://rustdesk-touch-signal.kaov8v5.workers.dev"
 
@@ -71,8 +82,8 @@ def load_or_create_config() -> dict:
             data = json.loads(cfg_path.read_text(encoding="utf-8"))
             if data.get("device_id") and data.get("password"):
                 data.setdefault("signal_url", DEFAULT_SIGNAL_URL)
-                data.setdefault("fps", 60)
-                data.setdefault("max_width", 1280)
+                data.setdefault("fps", 30)
+                data.setdefault("max_width", 1920)
                 return data
         except Exception:
             pass
@@ -81,8 +92,8 @@ def load_or_create_config() -> dict:
         "device_id": generate_device_id(),
         "password": generate_password(8),
         "signal_url": DEFAULT_SIGNAL_URL,
-        "fps": 60,
-        "max_width": 1280,
+        "fps": 30,
+        "max_width": 1920,
     }
     save_config(cfg)
     return cfg
@@ -490,11 +501,24 @@ class HostEngine:
             pc = RTCPeerConnection(configuration=rtc_config)
             self.peers[client_id] = pc
 
-            fps = int(self.cfg.get("fps") or 60)
-            max_w = int(self.cfg.get("max_width") or 1280)
+            fps = int(self.cfg.get("fps") or 30)
+            max_w = int(self.cfg.get("max_width") or 1920)
             video_track = DesktopVideoTrack(fps=fps, max_width=max_w)
             coord_w, coord_h = video_track.out_w, video_track.out_h
-            pc.addTrack(video_track)
+            sender = pc.addTrack(video_track)
+
+            # Prefer H.264 for sharp hardware-decoded text on iPadOS Safari & Chrome
+            try:
+                caps = RTCRtpSender.getCapabilities("video")
+                h264_first = [c for c in caps.codecs if c.mimeType.lower() == "video/h264"] + [
+                    c for c in caps.codecs if c.mimeType.lower() != "video/h264"
+                ]
+                for t in pc.getTransceivers():
+                    if t.sender == sender:
+                        t.setCodecPreferences(h264_first)
+                        break
+            except Exception:
+                pass
 
             @pc.on("datachannel")
             def on_datachannel(channel):

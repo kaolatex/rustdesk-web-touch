@@ -231,7 +231,12 @@ export class RustDeskWebClient {
     };
 
     const offer = await pc.createOffer();
-    await pc.setLocalDescription(offer);
+    // Raise SDP bandwidth ceiling to 8 Mbps for razor-sharp 1080p desktop text
+    const highBitrateSdp = (offer.sdp ?? '').replace(
+      /(m=video[^\r\n]+\r\n)/,
+      '$1b=AS:8000\r\n'
+    );
+    await pc.setLocalDescription({ type: 'offer', sdp: highBitrateSdp });
 
     // Wait briefly for initial STUN ICE candidates before sending auth_offer
     await new Promise<void>((resolve) => {
