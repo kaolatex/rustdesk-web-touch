@@ -49,6 +49,15 @@ try:
 except Exception:
     _dxcam = None
 
+from win_service import (
+    PROGRAM_DATA_DIR,
+    install_service,
+    is_service_running,
+    run_as_windows_service,
+    switch_to_input_desktop,
+    uninstall_service,
+)
+
 DEFAULT_SIGNAL_URL = "wss://rustdesk-touch-signal.kaov8v5.workers.dev"
 
 # Resolution & bitrate presets
@@ -153,12 +162,23 @@ def _install_fast_h264_encoder():
 _install_fast_h264_encoder()
 
 
-# ==================== Config Storage (%APPDATA%\RustDeskWebTouch\config.json) ====================
+# ==================== Shared Config Storage (C:\ProgramData\RustDeskWebTouch\config.json) ====================
 def get_config_path() -> Path:
-    appdata = os.environ.get("APPDATA") or str(Path.home())
-    cfg_dir = Path(appdata) / "RustDeskWebTouch"
-    cfg_dir.mkdir(parents=True, exist_ok=True)
-    return cfg_dir / "config.json"
+    """Use ProgramData so both SYSTEM Service and User GUI share the exact same ID & Password."""
+    PROGRAM_DATA_DIR.mkdir(parents=True, exist_ok=True)
+    shared_cfg = PROGRAM_DATA_DIR / "config.json"
+
+    # Migrate legacy %APPDATA%\RustDeskWebTouch\config.json once if present
+    if not shared_cfg.exists():
+        appdata = os.environ.get("APPDATA")
+        if appdata:
+            legacy = Path(appdata) / "RustDeskWebTouch" / "config.json"
+            if legacy.exists():
+                try:
+                    shared_cfg.write_text(legacy.read_text(encoding="utf-8-sig"), encoding="utf-8")
+                except Exception:
+                    pass
+    return shared_cfg
 
 
 def generate_device_id() -> str:
@@ -326,6 +346,7 @@ EXTENDED_KEYS = {
 
 
 def send_inputs(inputs):
+    switch_to_input_desktop()
     arr = (INPUT * len(inputs))(*inputs)
     user32.SendInput(len(inputs), arr, ctypes.sizeof(INPUT))
 
@@ -489,6 +510,7 @@ class DesktopVideoTrack(VideoStreamTrack):
         self._last_activity = self._start
         self._prev_sample: Optional[bytes] = None
         self._last_frame: Optional[av.VideoFrame] = None
+        self._last_desktop_name = "Default"
         self._slow_streak = 0
         self._fast_streak = 0
 
@@ -527,8 +549,21 @@ class DesktopVideoTrack(VideoStreamTrack):
             out_w, out_h = self.out_w, self.out_h
 
         arr = None
-        # 1) Ultra-fast DXGI Desktop Duplication (~3-4ms; returns None if screen is 100% unchanged!)
-        if self.dx_cam is not None:
+        _, desk_name = switch_to_input_desktop()
+        if desk_name != self._last_desktop_name:
+            self._last_desktop_name = desk_name
+            self._prev_sample = None
+            self._last_frame = None
+            try:
+                self.sct.close()
+            except Exception:
+                pass
+            self.sct = mss.MSS()
+            self.mon = self.sct.monitors[1]
+
+        # 1) Ultra-fast DXGI Desktop Duplication on Default desktop (~3-4ms)
+        # On Winlogon / UAC Secure Desktop, use GDI mss on the switched input desktop.
+        if desk_name == "Default" and self.dx_cam is not None:
             try:
                 dx_arr = self.dx_cam.grab()
                 if dx_arr is None and self._last_frame is not None and self._last_frame.width == out_w:
@@ -538,12 +573,21 @@ class DesktopVideoTrack(VideoStreamTrack):
                 if dx_arr is not None:
                     arr = dx_arr
             except Exception:
-                # UAC secure desktop or display mode change -> fall back to mss cleanly
                 arr = None
 
-        # 2) GDI mss fallback
+        # 2) GDI mss fallback (auto-switches thread into Winlogon / UAC Secure Desktop when locked!)
         if arr is None:
-            raw = self.sct.grab(self.mon)
+            try:
+                raw = self.sct.grab(self.mon)
+            except Exception:
+                switch_to_input_desktop()
+                try:
+                    self.sct.close()
+                except Exception:
+                    pass
+                self.sct = mss.MSS()
+                self.mon = self.sct.monitors[1]
+                raw = self.sct.grab(self.mon)
             bgra = raw.bgra
             sample = bgra[::4096]
             if (
@@ -982,20 +1026,25 @@ class TouchDeskHostApp:
 
         self.root = tk.Tk()
         self.root.title("TouchDesk Host")
-        self.root.geometry("380x350")
+        self.root.geometry("380x400")
         self.root.resizable(False, False)
         self.root.configure(bg="#F6F6F4")
 
         self.root.update_idletasks()
         sx = (self.root.winfo_screenwidth() - 380) // 2
-        sy = (self.root.winfo_screenheight() - 350) // 2
-        self.root.geometry(f"380x350+{sx}+{sy}")
+        sy = (self.root.winfo_screenheight() - 400) // 2
+        self.root.geometry(f"380x400+{sx}+{sy}")
 
+        self.service_mode = is_service_running()
         self._build_ui()
         self.root.protocol("WM_DELETE_WINDOW", self.hide_to_tray)
 
-        self.engine = HostEngine(self.cfg, self._on_engine_status)
-        self.engine.start()
+        self.engine: Optional[HostEngine] = None
+        if self.service_mode:
+            self._update_status_ui("#16A34A", "Service Active (Lock Screen OK)")
+        else:
+            self.engine = HostEngine(self.cfg, self._on_engine_status)
+            self.engine.start()
         self._start_tray()
 
     def _build_ui(self):
@@ -1153,6 +1202,25 @@ class TouchDeskHostApp:
             cursor="hand2",
         ).pack(side="right")
 
+        # Service toggle row (enables Lock Screen & UAC remote control as SYSTEM)
+        svc_row = tk.Frame(card, bg="#FFFFFF")
+        svc_row.pack(fill="x", pady=(10, 0))
+
+        self.svc_btn = tk.Button(
+            svc_row,
+            text="Uninstall Service" if self.service_mode else "Install Service (คุมตอนจอล็อกได้)",
+            command=self._toggle_service,
+            bg="#141413" if not self.service_mode else "#F0F0ED",
+            fg="#FFFFFF" if not self.service_mode else "#141413",
+            activebackground="#2C2C29",
+            activeforeground="#FFFFFF",
+            relief="flat",
+            pady=7,
+            font=("Segoe UI", 9),
+            cursor="hand2",
+        )
+        self.svc_btn.pack(fill="x")
+
         tk.Label(
             outer,
             text="Connect from: touchdesk.pages.dev",
@@ -1209,7 +1277,37 @@ class TouchDeskHostApp:
             self.cfg["max_width"] = RES_PRESETS[nxt][0]
         save_config(self.cfg)
         self.quality_btn.config(text=f"Res: {nxt.upper()}")
-        self.engine.apply_resolution_all(nxt)
+        if self.engine:
+            self.engine.apply_resolution_all(nxt)
+
+    def _toggle_service(self):
+        if self.service_mode:
+            ok, msg = uninstall_service()
+            if ok:
+                self.service_mode = False
+                self.svc_btn.config(
+                    text="Install Service (คุมตอนจอล็อกได้)", bg="#141413", fg="#FFFFFF"
+                )
+                self.engine = HostEngine(self.cfg, self._on_engine_status)
+                self.engine.start()
+                messagebox.showinfo("TouchDesk Service", msg, parent=self.root)
+            else:
+                messagebox.showerror("Uninstall Failed", msg, parent=self.root)
+        else:
+            if self.engine:
+                self.engine.stop()
+                self.engine = None
+            save_config(self.cfg)
+            ok, msg = install_service()
+            if ok:
+                self.service_mode = True
+                self.svc_btn.config(text="Uninstall Service", bg="#F0F0ED", fg="#141413")
+                self._update_status_ui("#16A34A", "Service Active (Lock Screen OK)")
+                messagebox.showinfo("TouchDesk Service", msg, parent=self.root)
+            else:
+                self.engine = HostEngine(self.cfg, self._on_engine_status)
+                self.engine.start()
+                messagebox.showerror("Install Failed", msg, parent=self.root)
 
     def _start_tray(self):
         menu = pystray.Menu(
@@ -1229,7 +1327,8 @@ class TouchDeskHostApp:
         self.root.focus_force()
 
     def quit_app(self):
-        self.engine.stop()
+        if self.engine:
+            self.engine.stop()
         if self.tray_icon:
             try:
                 self.tray_icon.stop()
@@ -1257,7 +1356,31 @@ def acquire_single_instance_mutex():
     return mutex
 
 
+def run_headless_system_worker():
+    """Headless SYSTEM worker launched in active Console Session by TouchDeskService."""
+    switch_to_input_desktop()
+    cfg = load_or_create_config()
+    engine = HostEngine(cfg, lambda _state, _text: None)
+    engine._run_thread()
+
+
 if __name__ == "__main__":
+    if "--service" in sys.argv:
+        try:
+            run_as_windows_service()
+        except Exception:
+            import traceback
+            (PROGRAM_DATA_DIR / "service_crash.log").write_text(traceback.format_exc(), encoding="utf-8")
+        sys.exit(0)
+
+    if "--worker" in sys.argv:
+        try:
+            run_headless_system_worker()
+        except Exception:
+            import traceback
+            (PROGRAM_DATA_DIR / "worker_crash.log").write_text(traceback.format_exc(), encoding="utf-8")
+        sys.exit(0)
+
     _instance_mutex = acquire_single_instance_mutex()
     if _instance_mutex is None:
         sys.exit(0)
