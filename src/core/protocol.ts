@@ -149,6 +149,7 @@ export function resolveWebSocketUrl(idServer: string, wsGatewayUrl?: string): st
   }
 
   const host = (idServer || 'rs-ny.rustdesk.com').replace(/^https?:\/\//, '').replace(/\/.*$/, '');
-  const protocol = typeof window !== 'undefined' && window.location.protocol === 'http:' ? 'wss' : 'wss';
+  const protocol =
+    typeof window !== 'undefined' && window.location.protocol === 'http:' ? 'ws' : 'wss';
   return `${protocol}://${host}:21118/ws/id`;
 }
