@@ -44,6 +44,9 @@ export class RustDeskWebClient {
   private isDemo = false;
   private serverLabel = 'rs-ny.rustdesk.com';
   private closed = false;
+  private decodingFrame = false;
+  private pendingFrame: ArrayBuffer | null = null;
+  private lastMoveSentAt = 0;
 
   constructor(callbacks: ClientCallbacks) {
     this.callbacks = callbacks;
@@ -185,23 +188,42 @@ export class RustDeskWebClient {
       return;
     }
 
-    // Binary video frame (JPEG / WebP / PNG)
+    // Binary video frame (JPEG / WebP / PNG) — latest-frame-only drop queue + frame_ack
     if (data instanceof ArrayBuffer && this.ctx && this.canvas) {
-      try {
-        const blob = new Blob([data]);
-        const bitmap = await createImageBitmap(blob);
-        if (bitmap.width !== this.remoteWidth || bitmap.height !== this.remoteHeight) {
-          this.remoteWidth = bitmap.width;
-          this.remoteHeight = bitmap.height;
-          this.canvas.width = bitmap.width;
-          this.canvas.height = bitmap.height;
-        }
-        this.ctx.drawImage(bitmap, 0, 0);
-        bitmap.close();
-        this.frameCounter++;
-      } catch {
-        // Ignore undecodable binary frames
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        this.ws.send('{"type":"frame_ack"}');
       }
+      this.pendingFrame = data;
+      if (!this.decodingFrame) {
+        void this.drainFrameQueue();
+      }
+    }
+  }
+
+  private async drainFrameQueue() {
+    this.decodingFrame = true;
+    try {
+      while (this.pendingFrame && !this.closed && this.ctx && this.canvas) {
+        const buf = this.pendingFrame;
+        this.pendingFrame = null;
+        try {
+          const blob = new Blob([buf], { type: 'image/jpeg' });
+          const bitmap = await createImageBitmap(blob);
+          if (bitmap.width !== this.remoteWidth || bitmap.height !== this.remoteHeight) {
+            this.remoteWidth = bitmap.width;
+            this.remoteHeight = bitmap.height;
+            this.canvas.width = bitmap.width;
+            this.canvas.height = bitmap.height;
+          }
+          this.ctx.drawImage(bitmap, 0, 0);
+          bitmap.close();
+          this.frameCounter++;
+        } catch {
+          // Ignore undecodable binary frames
+        }
+      }
+    } finally {
+      this.decodingFrame = false;
     }
   }
 
@@ -236,6 +258,12 @@ export class RustDeskWebClient {
       return;
     }
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      // Coalesce high-frequency 120Hz touchmove packets to ~60Hz so upstream never queues
+      if (packet.type === 'move') {
+        const now = performance.now();
+        if (now - this.lastMoveSentAt < 16) return;
+        this.lastMoveSentAt = now;
+      }
       this.ws.send(encodeMousePacket(packet));
     }
   }
