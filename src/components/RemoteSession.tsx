@@ -76,7 +76,10 @@ export const RemoteSession: React.FC<RemoteSessionProps> = ({
     });
 
     clientRef.current = client;
-    client.attachCanvas(surfaceRef.current?.getCanvas() ?? null);
+    client.attachMedia(
+      surfaceRef.current?.getCanvas() ?? null,
+      surfaceRef.current?.getVideo() ?? null
+    );
     client.connect(params);
 
     return () => {
@@ -181,9 +184,10 @@ export const RemoteSession: React.FC<RemoteSessionProps> = ({
       {/* Gesture Toast */}
       {toast && <div className="gesture-toast">{toast}</div>}
 
-      {/* Dual Mouse / Touch Surface + Remote Canvas */}
+      {/* Dual Mouse / Touch Surface + Remote WebRTC Video / Sandbox Canvas */}
       <TouchSurface
         ref={surfaceRef}
+        isDemo={Boolean(params.demoMode)}
         mouseMode={mouseMode}
         fitMode={fitMode}
         remoteWidth={stats.remoteWidth}

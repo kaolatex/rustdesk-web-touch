@@ -4,12 +4,11 @@ import {
   Eye,
   EyeOff,
   ArrowRight,
-  SlidersHorizontal,
   Trash2,
   KeyRound,
   Play,
 } from 'lucide-react';
-import type { ConnectionParams, SavedHost, ServerConfig } from '../types/rustdesk';
+import type { ConnectionParams, SavedHost } from '../types/rustdesk';
 import {
   DEFAULT_SERVER_CONFIG,
   formatRemoteId,
@@ -29,27 +28,17 @@ export const ConnectionHub: React.FC<ConnectionHubProps> = ({
 }) => {
   const [remoteId, setRemoteId] = useState('');
   const [password, setPassword] = useState('');
-  const [alias, setAlias] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [rememberPassword, setRememberPassword] = useState(true);
-
-  const [showServerPanel, setShowServerPanel] = useState(false);
-  const [serverMode, setServerMode] = useState<'public' | 'custom'>('public');
-  const [server, setServer] = useState<ServerConfig>({ ...DEFAULT_SERVER_CONFIG });
   const [formError, setFormError] = useState<string | null>(null);
 
-  // Support 1-click URL query prefill (?id=...&pw=...&ws=...)
+  // Support optional 1-click query prefill (?id=...&pw=...)
   useEffect(() => {
     const q = new URLSearchParams(window.location.search);
     const qId = q.get('id');
     const qPw = q.get('pw');
-    const qWs = q.get('ws');
     if (qId) setRemoteId(formatRemoteId(qId));
     if (qPw) setPassword(qPw);
-    if (qWs) {
-      setServerMode('custom');
-      setServer((s) => ({ ...s, wsGatewayUrl: qWs }));
-    }
   }, []);
 
   const handleIdChange = (raw: string) => {
@@ -69,12 +58,8 @@ export const ConnectionHub: React.FC<ConnectionHubProps> = ({
     onConnect({
       remoteId: cleanId,
       password,
-      alias: alias.trim() || undefined,
       rememberPassword,
-      server:
-        serverMode === 'public'
-          ? { ...DEFAULT_SERVER_CONFIG }
-          : { ...DEFAULT_SERVER_CONFIG, ...server },
+      server: { ...DEFAULT_SERVER_CONFIG },
       demoMode: false,
     });
   };
@@ -85,7 +70,7 @@ export const ConnectionHub: React.FC<ConnectionHubProps> = ({
       password: host.password ?? '',
       alias: host.alias,
       rememberPassword: host.rememberPassword,
-      server: { ...DEFAULT_SERVER_CONFIG, ...host.server },
+      server: { ...DEFAULT_SERVER_CONFIG },
       demoMode: false,
     });
   };
@@ -96,17 +81,10 @@ export const ConnectionHub: React.FC<ConnectionHubProps> = ({
       password: '',
       alias: 'Touch Sandbox',
       rememberPassword: false,
-      server,
+      server: { ...DEFAULT_SERVER_CONFIG },
       demoMode: true,
     });
   };
-
-  const activeServerLabel =
-    serverMode === 'custom' && server.wsGatewayUrl
-      ? server.wsGatewayUrl.replace(/^wss?:\/\//, '').split('/')[0]
-      : serverMode === 'custom' && server.idServer
-      ? server.idServer
-      : DEFAULT_SERVER_CONFIG.idServer;
 
   return (
     <div className="hub-shell">
@@ -123,18 +101,13 @@ export const ConnectionHub: React.FC<ConnectionHubProps> = ({
             </div>
           </div>
 
-          <button
-            type="button"
-            className="server-indicator"
-            onClick={() => setShowServerPanel((v) => !v)}
-            title="ตั้งค่าเซิร์ฟเวอร์"
-          >
+          <div className="server-indicator" style={{ cursor: 'default' }}>
             <span className="server-dot" />
-            <span>{activeServerLabel}</span>
-          </button>
+            <span>WebRTC P2P</span>
+          </div>
         </header>
 
-        {/* Single-Focus Connection Form */}
+        {/* Clean 2-Field Connection Card — Just Remote ID & Password */}
         <form className="connect-card" onSubmit={handleSubmit}>
           <div className="field">
             <label className="field-label" htmlFor="remote-id">
@@ -146,7 +119,7 @@ export const ConnectionHub: React.FC<ConnectionHubProps> = ({
               inputMode="numeric"
               autoComplete="off"
               autoFocus
-              placeholder="706 980 293"
+              placeholder="127 118 110"
               className="field-input id-input"
               value={remoteId}
               onChange={(e) => handleIdChange(e.target.value)}
@@ -188,111 +161,7 @@ export const ConnectionHub: React.FC<ConnectionHubProps> = ({
               />
               <span>จำเครื่องนี้ไว้เชื่อมต่อครั้งหน้า</span>
             </label>
-
-            <button
-              type="button"
-              className="link-btn"
-              onClick={() => setShowServerPanel((v) => !v)}
-            >
-              <SlidersHorizontal size={14} />
-              <span>เซิร์ฟเวอร์</span>
-            </button>
           </div>
-
-          {/* Collapsible Server & Nickname Settings */}
-          {showServerPanel && (
-            <div className="server-panel">
-              <div className="segmented" role="tablist">
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={serverMode === 'public'}
-                  className={`segmented-btn ${serverMode === 'public' ? 'active' : ''}`}
-                  onClick={() => setServerMode('public')}
-                >
-                  Public (ค่าเริ่มต้น)
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={serverMode === 'custom'}
-                  className={`segmented-btn ${serverMode === 'custom' ? 'active' : ''}`}
-                  onClick={() => setServerMode('custom')}
-                >
-                  Custom / Local WS
-                </button>
-              </div>
-
-              <div className="field">
-                <label className="field-label" htmlFor="host-alias">
-                  ชื่อเล่นเครื่อง (ไม่บังคับ)
-                </label>
-                <input
-                  id="host-alias"
-                  type="text"
-                  className="field-input compact"
-                  style={{ fontFamily: 'inherit' }}
-                  placeholder="เช่น คอมที่บ้าน, MacBook Pro"
-                  value={alias}
-                  onChange={(e) => setAlias(e.target.value)}
-                />
-              </div>
-
-              {serverMode === 'custom' && (
-                <>
-                  <div className="field">
-                    <label className="field-label" htmlFor="ws-gateway">
-                      WebSocket Gateway URL
-                    </label>
-                    <input
-                      id="ws-gateway"
-                      type="url"
-                      className="field-input compact"
-                      placeholder="ws://192.168.1.144:21118/ws/id"
-                      value={server.wsGatewayUrl}
-                      onChange={(e) =>
-                        setServer((s) => ({ ...s, wsGatewayUrl: e.target.value.trim() }))
-                      }
-                    />
-                  </div>
-
-                  <div className="field-grid-2">
-                    <div className="field">
-                      <label className="field-label" htmlFor="id-server">
-                        ID Server
-                      </label>
-                      <input
-                        id="id-server"
-                        type="text"
-                        className="field-input compact"
-                        placeholder="rs-ny.rustdesk.com"
-                        value={server.idServer}
-                        onChange={(e) =>
-                          setServer((s) => ({ ...s, idServer: e.target.value.trim() }))
-                        }
-                      />
-                    </div>
-
-                    <div className="field">
-                      <label className="field-label" htmlFor="relay-key">
-                        Relay Key
-                      </label>
-                      <input
-                        id="relay-key"
-                        type="text"
-                        className="field-input compact"
-                        placeholder="ไม่บังคับ"
-                        value={server.publicKey}
-                        onChange={(e) =>
-                          setServer((s) => ({ ...s, publicKey: e.target.value.trim() }))
-                        }
-                      />
-                    </div>
-                  </div>
-                </>
-              )}
-            </div>
-          )}
 
           {formError && <div className="error-banner">{formError}</div>}
 
@@ -307,7 +176,7 @@ export const ConnectionHub: React.FC<ConnectionHubProps> = ({
           </button>
         </form>
 
-        {/* Saved Hosts — Rendered ONLY when there are saved devices (no dead empty box) */}
+        {/* Saved Hosts — Only shown when user has saved devices */}
         {savedHosts.length > 0 && (
           <section className="saved-section">
             <div className="saved-heading">เครื่องที่เคยเชื่อมต่อ</div>
@@ -345,7 +214,7 @@ export const ConnectionHub: React.FC<ConnectionHubProps> = ({
         )}
 
         <footer className="hub-footer">
-          <span>Virtual Trackpad • Dual Keyboard</span>
+          <span>Direct P2P UDP • 60 FPS</span>
           <span>iPadOS & Mobile Ready</span>
         </footer>
       </div>

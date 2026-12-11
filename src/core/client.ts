@@ -6,14 +6,17 @@ import type {
   QualityPreset,
   RemoteSessionStats,
 } from '../types/rustdesk';
-import {
-  buildLoginPayload,
-  buildRendezvousHandshake,
-  encodeKeyPacket,
-  encodeMousePacket,
-  resolveWebSocketUrl,
-} from './protocol';
+import { encodeKeyPacket, encodeMousePacket } from './protocol';
 import { DemoDesktopRenderer } from './demoDesktop';
+
+const DEFAULT_SIGNAL_BASE = 'wss://rustdesk-touch-signal.kaov8v5.workers.dev';
+
+const RTC_CONFIG: RTCConfiguration = {
+  iceServers: [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun.cloudflare.com:3478' },
+  ],
+};
 
 export interface ClientCallbacks {
   onPhaseChange: (phase: ConnectionPhase, detail?: string) => void;
@@ -22,39 +25,43 @@ export interface ClientCallbacks {
 }
 
 /**
- * Universal RustDesk Web Client Engine
- * - Connects via WebSocket to RustDesk signaling/relay (`rs-ny.rustdesk.com` or custom server)
- * - Supports interactive Sandbox/Demo mode so touch controls & keyboards can be tested immediately
- * - Renders remote JPEG/WebP/Canvas frames smoothly at device DPR
+ * Universal WebRTC P2P RustDesk Touch Client
+ * - Uses Cloudflare Workers Durable Objects for 1-second SDP/ICE signaling (no Tunnel needed)
+ * - Streams 60 FPS desktop video directly P2P UDP into <video> (hardware decoded on iPadOS Safari)
+ * - Sends Mouse, Scroll & Dual Keyboard inputs over WebRTC DataChannel (~1-15ms RTT)
  */
 export class RustDeskWebClient {
-  private ws: WebSocket | null = null;
+  private signalWs: WebSocket | null = null;
+  private pc: RTCPeerConnection | null = null;
+  private dc: RTCDataChannel | null = null;
+
   private canvas: HTMLCanvasElement | null = null;
   private ctx: CanvasRenderingContext2D | null = null;
+  private video: HTMLVideoElement | null = null;
+
   private callbacks: ClientCallbacks;
   private demoRenderer: DemoDesktopRenderer | null = null;
   private demoRafId: number | null = null;
   private statsInterval: number | null = null;
 
-  private remoteWidth = 1920;
-  private remoteHeight = 1080;
+  private remoteWidth = 1280;
+  private remoteHeight = 720;
   private frameCounter = 0;
+  private lastVideoFrames = 0;
   private lastPingAt = 0;
-  private latencyMs = 18;
+  private latencyMs = 0;
   private isDemo = false;
-  private serverLabel = 'rs-ny.rustdesk.com';
   private closed = false;
-  private decodingFrame = false;
-  private pendingFrame: ArrayBuffer | null = null;
   private lastMoveSentAt = 0;
 
   constructor(callbacks: ClientCallbacks) {
     this.callbacks = callbacks;
   }
 
-  public attachCanvas(canvas: HTMLCanvasElement | null) {
+  public attachMedia(canvas: HTMLCanvasElement | null, video: HTMLVideoElement | null) {
     this.canvas = canvas;
     this.ctx = canvas ? canvas.getContext('2d', { alpha: false }) : null;
+    this.video = video;
     if (this.canvas) {
       this.canvas.width = this.remoteWidth;
       this.canvas.height = this.remoteHeight;
@@ -65,79 +72,194 @@ export class RustDeskWebClient {
     this.disconnect();
     this.closed = false;
     this.isDemo = Boolean(params.demoMode);
-    this.serverLabel = params.server.wsGatewayUrl
-      ? params.server.wsGatewayUrl.replace(/^wss?:\/\//, '')
-      : `${params.server.idServer}:${params.server.idPort}`;
 
     if (this.isDemo) {
       this.startDemoSession();
       return;
     }
 
-    const wsUrl = resolveWebSocketUrl(params.server.idServer, params.server.wsGatewayUrl);
-    this.callbacks.onPhaseChange('resolving', `Connecting to ${wsUrl}`);
+    const cleanId = params.remoteId.replace(/\s+/g, '').trim();
+    const signalBase = (params.server.wsGatewayUrl || DEFAULT_SIGNAL_BASE).replace(/\/+$/, '');
+    const wsUrl = signalBase.includes('/ws/room/')
+      ? signalBase
+      : `${signalBase}/ws/room/${encodeURIComponent(cleanId)}?role=client`;
 
-    try {
-      const ws = new WebSocket(wsUrl);
-      ws.binaryType = 'arraybuffer';
-      this.ws = ws;
+    this.callbacks.onPhaseChange('resolving', `กำลังค้นหาเครื่อง ${cleanId} ผ่าน P2P Signaling...`);
 
-      const connectTimeout = window.setTimeout(() => {
-        if (ws.readyState === WebSocket.CONNECTING) {
-          ws.close();
-          this.callbacks.onPhaseChange('error');
-          this.callbacks.onError(
-            `ไม่สามารถเชื่อมต่อ WebSocket ไปยัง ${wsUrl} ได้ (เซิร์ฟเวอร์ RustDesk สาธารณะบนพอร์ต 21115-21116 ใช้โปรโตคอล TCP/UDP โดยตรง — สำหรับใช้งานบน Browser กรุณาระบุ Custom WebSocket Gateway เช่น RustDesk Pro พอร์ต 21118 หรือใช้โหมด Interactive Sandbox เพื่อทดสอบระบบควบคุม)`
-          );
-        }
-      }, 6500);
+    const ws = new WebSocket(wsUrl);
+    this.signalWs = ws;
 
-      ws.onopen = () => {
-        window.clearTimeout(connectTimeout);
-        this.callbacks.onPhaseChange('authenticating', `Handshaking with ${params.remoteId}...`);
-        ws.send(
-          buildRendezvousHandshake({
-            remoteId: params.remoteId,
-            idServer: params.server.idServer,
-            idPort: params.server.idPort,
-            relayServer: params.server.relayServer,
-            relayPort: params.server.relayPort,
-            publicKey: params.server.publicKey,
-          })
-        );
-        ws.send(buildLoginPayload(params.remoteId, params.password));
-        this.startStatsLoop();
-      };
-
-      ws.onmessage = (event) => {
-        this.handleIncomingMessage(event.data);
-      };
-
-      ws.onerror = () => {
-        window.clearTimeout(connectTimeout);
-        if (this.closed) return;
+    const connectTimeout = window.setTimeout(() => {
+      if (!this.closed && this.pc?.connectionState !== 'connected') {
         this.callbacks.onPhaseChange('error');
         this.callbacks.onError(
-          `เชื่อมต่อ WebSocket (${wsUrl}) ไม่สำเร็จ — ตรวจสอบว่าเซิร์ฟเวอร์เปิดใช้งาน WebSocket (พอร์ต 21118/21119) หรือรองรับ WSS แล้ว`
+          `เชื่อมต่อเครื่อง ${cleanId} ไม่สำเร็จภายในเวลาที่กำหนด กรุณาตรวจสอบว่า Host Agent เปิดออนไลน์อยู่`
         );
-      };
+        this.cleanupWebRTC();
+      }
+    }, 15000);
 
-      ws.onclose = (ev) => {
+    ws.onopen = async () => {
+      try {
+        await this.startWebRTCOffer(ws, params.password);
+      } catch (err) {
         window.clearTimeout(connectTimeout);
-        if (this.closed) return;
-        if (ev.code !== 1000) {
+        this.callbacks.onPhaseChange('error');
+        this.callbacks.onError(err instanceof Error ? err.message : 'WebRTC initialization failed');
+      }
+    };
+
+    ws.onmessage = async (ev) => {
+      if (typeof ev.data !== 'string') return;
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(ev.data) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+
+      if (msg.type === 'room_status') {
+        if (msg.hostOnline === false) {
+          window.clearTimeout(connectTimeout);
           this.callbacks.onPhaseChange('error');
-          this.callbacks.onError(`การเชื่อมต่อถูกปิด (Code ${ev.code})`);
+          this.callbacks.onError(
+            `เครื่องปลายทาง (${cleanId}) ยังไม่ออนไลน์ กรุณาเปิด Host Agent บนเครื่องเป้าหมายก่อนเชื่อมต่อ`
+          );
+          ws.close();
+        }
+        return;
+      }
+
+      if (msg.type === 'error') {
+        window.clearTimeout(connectTimeout);
+        this.callbacks.onPhaseChange('error');
+        this.callbacks.onError(String(msg.message || 'ไม่สามารถยืนยันตัวตนได้'));
+        this.cleanupWebRTC();
+        return;
+      }
+
+      if (msg.type === 'auth_answer' && this.pc && typeof msg.sdp === 'string') {
+        if (typeof msg.width === 'number' && typeof msg.height === 'number') {
+          this.remoteWidth = msg.width;
+          this.remoteHeight = msg.height;
+        }
+        this.callbacks.onPhaseChange('authenticating', 'กำลังจับคู่เส้นทาง P2P UDP...');
+        await this.pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp });
+        window.clearTimeout(connectTimeout);
+        return;
+      }
+
+      if (msg.type === 'ice' && this.pc && msg.candidate) {
+        try {
+          await this.pc.addIceCandidate(msg.candidate as RTCIceCandidateInit);
+        } catch {
+          // Ignore late ICE candidates
+        }
+      }
+    };
+
+    ws.onerror = () => {
+      window.clearTimeout(connectTimeout);
+      if (this.closed) return;
+      this.callbacks.onPhaseChange('error');
+      this.callbacks.onError('ไม่สามารถติดต่อ Signaling Server ได้ กรุณาตรวจสอบอินเทอร์เน็ต');
+    };
+  }
+
+  private async startWebRTCOffer(ws: WebSocket, password: string) {
+    const pc = new RTCPeerConnection(RTC_CONFIG);
+    this.pc = pc;
+
+    // Request receiving 60 FPS desktop video track from host
+    pc.addTransceiver('video', { direction: 'recvonly' });
+
+    // Create low-latency DataChannel for mouse, scroll, keyboard & ping
+    const dc = pc.createDataChannel('input', { ordered: true });
+    this.dc = dc;
+
+    dc.onopen = () => {
+      this.callbacks.onPhaseChange('connected');
+      this.startStatsLoop();
+      // Close signaling socket once P2P DataChannel is live
+      if (this.signalWs && this.signalWs.readyState === WebSocket.OPEN) {
+        this.signalWs.close(1000, 'P2P established');
+      }
+    };
+
+    dc.onmessage = (ev) => {
+      if (typeof ev.data !== 'string') return;
+      try {
+        const msg = JSON.parse(ev.data) as Record<string, unknown>;
+        if (msg.type === 'pong' && this.lastPingAt > 0) {
+          this.latencyMs = Math.max(1, Math.round(performance.now() - this.lastPingAt));
+        }
+      } catch {
+        // Ignore malformed control packets
+      }
+    };
+
+    pc.ontrack = (event) => {
+      const stream = event.streams[0] || new MediaStream([event.track]);
+      if (this.video) {
+        this.video.srcObject = stream;
+        this.video.play().catch(() => {
+          // Autoplay muted retry handled by browser
+        });
+      }
+    };
+
+    pc.onicecandidate = (event) => {
+      if (event.candidate && ws.readyState === WebSocket.OPEN) {
+        ws.send(
+          JSON.stringify({
+            type: 'ice',
+            candidate: event.candidate.toJSON(),
+          })
+        );
+      }
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (this.closed) return;
+      if (pc.connectionState === 'connected') {
+        this.callbacks.onPhaseChange('connected');
+        this.startStatsLoop();
+      } else if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
+        this.callbacks.onPhaseChange('error');
+        this.callbacks.onError('การเชื่อมต่อ P2P ขาดหาย กรุณาเชื่อมต่อใหม่อีกครั้ง');
+      }
+    };
+
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+
+    // Wait briefly for initial STUN ICE candidates before sending auth_offer
+    await new Promise<void>((resolve) => {
+      if (pc.iceGatheringState === 'complete') {
+        resolve();
+        return;
+      }
+      const timer = window.setTimeout(resolve, 1200);
+      pc.onicegatheringstatechange = () => {
+        if (pc.iceGatheringState === 'complete') {
+          window.clearTimeout(timer);
+          resolve();
         }
       };
-    } catch (err) {
-      this.callbacks.onPhaseChange('error');
-      this.callbacks.onError(err instanceof Error ? err.message : 'WebSocket initialization failed');
-    }
+    });
+
+    this.callbacks.onPhaseChange('authenticating', 'กำลังตรวจสอบรหัสผ่านกับเครื่องปลายทาง...');
+    ws.send(
+      JSON.stringify({
+        type: 'auth_offer',
+        password,
+        sdp: pc.localDescription?.sdp ?? offer.sdp,
+      })
+    );
   }
 
   private startDemoSession() {
-    this.callbacks.onPhaseChange('resolving', 'Initializing local touch sandbox...');
+    this.callbacks.onPhaseChange('resolving', 'กำลังเปิดโหมดทดสอบ...');
     window.setTimeout(() => {
       if (this.closed) return;
       this.demoRenderer = new DemoDesktopRenderer();
@@ -159,85 +281,32 @@ export class RustDeskWebClient {
         this.demoRafId = window.requestAnimationFrame(loop);
       };
       this.demoRafId = window.requestAnimationFrame(loop);
-    }, 350);
-  }
-
-  private async handleIncomingMessage(data: string | ArrayBuffer) {
-    if (typeof data === 'string') {
-      try {
-        const msg = JSON.parse(data) as Record<string, unknown>;
-        if (msg.type === 'login_response' || msg.type === 'peer_info') {
-          if (typeof msg.width === 'number' && typeof msg.height === 'number') {
-            this.remoteWidth = msg.width;
-            this.remoteHeight = msg.height;
-            if (this.canvas) {
-              this.canvas.width = this.remoteWidth;
-              this.canvas.height = this.remoteHeight;
-            }
-          }
-          this.callbacks.onPhaseChange('connected');
-        } else if (msg.type === 'pong' && this.lastPingAt > 0) {
-          this.latencyMs = Math.max(1, Math.round(performance.now() - this.lastPingAt));
-        } else if (msg.type === 'error' && typeof msg.message === 'string') {
-          this.callbacks.onPhaseChange('error');
-          this.callbacks.onError(msg.message);
-        }
-      } catch {
-        // Ignore non-JSON text frames
-      }
-      return;
-    }
-
-    // Binary video frame (JPEG / WebP / PNG) — latest-frame-only drop queue + frame_ack
-    if (data instanceof ArrayBuffer && this.ctx && this.canvas) {
-      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-        this.ws.send('{"type":"frame_ack"}');
-      }
-      this.pendingFrame = data;
-      if (!this.decodingFrame) {
-        void this.drainFrameQueue();
-      }
-    }
-  }
-
-  private async drainFrameQueue() {
-    this.decodingFrame = true;
-    try {
-      while (this.pendingFrame && !this.closed && this.ctx && this.canvas) {
-        const buf = this.pendingFrame;
-        this.pendingFrame = null;
-        try {
-          const blob = new Blob([buf], { type: 'image/jpeg' });
-          const bitmap = await createImageBitmap(blob);
-          if (bitmap.width !== this.remoteWidth || bitmap.height !== this.remoteHeight) {
-            this.remoteWidth = bitmap.width;
-            this.remoteHeight = bitmap.height;
-            this.canvas.width = bitmap.width;
-            this.canvas.height = bitmap.height;
-          }
-          this.ctx.drawImage(bitmap, 0, 0);
-          bitmap.close();
-          this.frameCounter++;
-        } catch {
-          // Ignore undecodable binary frames
-        }
-      }
-    } finally {
-      this.decodingFrame = false;
-    }
+    }, 250);
   }
 
   private startStatsLoop() {
     if (this.statsInterval) window.clearInterval(this.statsInterval);
     this.statsInterval = window.setInterval(() => {
-      const fps = this.frameCounter;
+      let fps = this.frameCounter;
       this.frameCounter = 0;
 
-      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      if (!this.isDemo && this.video) {
+        if (this.video.videoWidth > 0 && this.video.videoHeight > 0) {
+          this.remoteWidth = this.video.videoWidth;
+          this.remoteHeight = this.video.videoHeight;
+        }
+        const q = this.video.getVideoPlaybackQuality?.();
+        if (q) {
+          fps = Math.max(0, q.totalVideoFrames - this.lastVideoFrames);
+          this.lastVideoFrames = q.totalVideoFrames;
+        }
+      }
+
+      if (this.dc && this.dc.readyState === 'open') {
         this.lastPingAt = performance.now();
-        this.ws.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
+        this.dc.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
       } else if (this.isDemo) {
-        this.latencyMs = 4 + Math.floor(Math.random() * 4);
+        this.latencyMs = 1;
       }
 
       this.callbacks.onStatsUpdate({
@@ -245,8 +314,8 @@ export class RustDeskWebClient {
         remoteHeight: this.remoteHeight,
         fps,
         latencyMs: this.latencyMs,
-        codec: this.isDemo ? 'Canvas2D Sandbox' : 'WebSocket Stream',
-        serverLabel: this.isDemo ? 'Local Touch Sandbox' : this.serverLabel,
+        codec: this.isDemo ? 'Sandbox Canvas' : 'WebRTC P2P',
+        serverLabel: this.isDemo ? 'Touch Sandbox' : 'Direct P2P UDP',
         isDemo: this.isDemo,
       });
     }, 1000);
@@ -257,14 +326,13 @@ export class RustDeskWebClient {
       this.demoRenderer.handleMouse(packet);
       return;
     }
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      // Coalesce high-frequency 120Hz touchmove packets to ~60Hz so upstream never queues
+    if (this.dc && this.dc.readyState === 'open') {
       if (packet.type === 'move') {
         const now = performance.now();
-        if (now - this.lastMoveSentAt < 16) return;
+        if (now - this.lastMoveSentAt < 12) return;
         this.lastMoveSentAt = now;
       }
-      this.ws.send(encodeMousePacket(packet));
+      this.dc.send(encodeMousePacket(packet));
     }
   }
 
@@ -273,19 +341,43 @@ export class RustDeskWebClient {
       this.demoRenderer.handleKey(packet);
       return;
     }
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(encodeKeyPacket(packet));
+    if (this.dc && this.dc.readyState === 'open') {
+      this.dc.send(encodeKeyPacket(packet));
     }
   }
 
-  public setQuality(preset: QualityPreset) {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify({ type: 'set_quality', quality: preset }));
-    }
+  public setQuality(_preset: QualityPreset) {
+    // WebRTC adapts bitrate automatically via RTCP REMB/TWCC
   }
 
-  public getRemoteDimensions() {
-    return { width: this.remoteWidth, height: this.remoteHeight };
+  private cleanupWebRTC() {
+    if (this.dc) {
+      try {
+        this.dc.close();
+      } catch {
+        // ignore
+      }
+      this.dc = null;
+    }
+    if (this.pc) {
+      try {
+        this.pc.close();
+      } catch {
+        // ignore
+      }
+      this.pc = null;
+    }
+    if (this.signalWs) {
+      try {
+        this.signalWs.close(1000, 'Client disconnect');
+      } catch {
+        // ignore
+      }
+      this.signalWs = null;
+    }
+    if (this.video) {
+      this.video.srcObject = null;
+    }
   }
 
   public disconnect() {
@@ -298,14 +390,7 @@ export class RustDeskWebClient {
       window.clearInterval(this.statsInterval);
       this.statsInterval = null;
     }
-    if (this.ws) {
-      try {
-        this.ws.close(1000, 'Client disconnect');
-      } catch {
-        // Ignore close errors
-      }
-      this.ws = null;
-    }
+    this.cleanupWebRTC();
     this.demoRenderer = null;
   }
 }

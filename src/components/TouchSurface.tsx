@@ -11,9 +11,11 @@ import type { FitMode, MouseInputPacket, MouseMode } from '../types/rustdesk';
 export interface TouchSurfaceHandle {
   clickAtCursor: (button: 'left' | 'right') => void;
   getCanvas: () => HTMLCanvasElement | null;
+  getVideo: () => HTMLVideoElement | null;
 }
 
 interface TouchSurfaceProps {
+  isDemo: boolean;
   mouseMode: MouseMode;
   fitMode: FitMode;
   remoteWidth: number;
@@ -41,6 +43,7 @@ interface TouchGestureState {
 export const TouchSurface = forwardRef<TouchSurfaceHandle, TouchSurfaceProps>(
   (
     {
+      isDemo,
       mouseMode,
       fitMode,
       remoteWidth,
@@ -52,7 +55,13 @@ export const TouchSurface = forwardRef<TouchSurfaceHandle, TouchSurfaceProps>(
     ref
   ) => {
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
+    const videoRef = useRef<HTMLVideoElement | null>(null);
     const stageRef = useRef<HTMLDivElement | null>(null);
+
+    const getMediaRect = useCallback(() => {
+      const el = isDemo ? canvasRef.current : videoRef.current;
+      return el?.getBoundingClientRect() ?? null;
+    }, [isDemo]);
 
     // Remote coordinate cursor state (0..remoteWidth, 0..remoteHeight)
     const cursorRef = useRef({ x: remoteWidth / 2, y: remoteHeight / 2 });
@@ -83,15 +92,13 @@ export const TouchSurface = forwardRef<TouchSurfaceHandle, TouchSurfaceProps>(
     );
 
     const syncScreenCursorFromRemote = useCallback(() => {
-      const canvas = canvasRef.current;
-      if (!canvas) return;
-      const rect = canvas.getBoundingClientRect();
-      if (rect.width === 0 || rect.height === 0) return;
+      const rect = getMediaRect();
+      if (!rect || rect.width === 0 || rect.height === 0) return;
 
       const sx = rect.left + (cursorRef.current.x / remoteWidth) * rect.width;
       const sy = rect.top + (cursorRef.current.y / remoteHeight) * rect.height;
       setScreenCursor({ x: sx, y: sy });
-    }, [remoteWidth, remoteHeight]);
+    }, [getMediaRect, remoteWidth, remoteHeight]);
 
     useEffect(() => {
       syncScreenCursorFromRemote();
@@ -101,21 +108,18 @@ export const TouchSurface = forwardRef<TouchSurfaceHandle, TouchSurfaceProps>(
 
     const clientToRemote = useCallback(
       (clientX: number, clientY: number) => {
-        const canvas = canvasRef.current;
-        if (!canvas) return cursorRef.current;
-        const rect = canvas.getBoundingClientRect();
-        if (rect.width === 0 || rect.height === 0) return cursorRef.current;
+        const rect = getMediaRect();
+        if (!rect || rect.width === 0 || rect.height === 0) return cursorRef.current;
         const rx = ((clientX - rect.left) / rect.width) * remoteWidth;
         const ry = ((clientY - rect.top) / rect.height) * remoteHeight;
         return clampRemote(rx, ry);
       },
-      [remoteWidth, remoteHeight, clampRemote]
+      [getMediaRect, remoteWidth, remoteHeight, clampRemote]
     );
 
     const moveCursorRelative = useCallback(
       (dxClient: number, dyClient: number) => {
-        const canvas = canvasRef.current;
-        const rect = canvas?.getBoundingClientRect();
+        const rect = getMediaRect();
         const scaleX = rect && rect.width > 0 ? remoteWidth / rect.width : 1;
         const scaleY = rect && rect.height > 0 ? remoteHeight / rect.height : 1;
 
@@ -131,7 +135,7 @@ export const TouchSurface = forwardRef<TouchSurfaceHandle, TouchSurfaceProps>(
         syncScreenCursorFromRemote();
         onMousePacket({ type: 'move', x: next.x, y: next.y });
       },
-      [remoteWidth, remoteHeight, sensitivity, clampRemote, syncScreenCursorFromRemote, onMousePacket]
+      [getMediaRect, remoteWidth, remoteHeight, sensitivity, clampRemote, syncScreenCursorFromRemote, onMousePacket]
     );
 
     const emitClick = useCallback(
@@ -154,6 +158,7 @@ export const TouchSurface = forwardRef<TouchSurfaceHandle, TouchSurfaceProps>(
           onGestureToast?.(button === 'left' ? 'Left Click' : 'Right Click');
         },
         getCanvas: () => canvasRef.current,
+        getVideo: () => videoRef.current,
       }),
       [emitClick, onGestureToast]
     );
@@ -372,12 +377,22 @@ export const TouchSurface = forwardRef<TouchSurfaceHandle, TouchSurfaceProps>(
         onWheel={handleWheel}
         onContextMenu={(e) => e.preventDefault()}
       >
-        <canvas
-          ref={canvasRef}
-          className={`remote-canvas fit-${fitMode}`}
-          width={remoteWidth}
-          height={remoteHeight}
-        />
+        {isDemo ? (
+          <canvas
+            ref={canvasRef}
+            className={`remote-canvas fit-${fitMode}`}
+            width={remoteWidth}
+            height={remoteHeight}
+          />
+        ) : (
+          <video
+            ref={videoRef}
+            className={`remote-canvas fit-${fitMode}`}
+            autoPlay
+            playsInline
+            muted
+          />
+        )}
 
         {/* Always-visible Virtual Cursor in Trackpad Mode */}
         {mouseMode === 'trackpad' && (
