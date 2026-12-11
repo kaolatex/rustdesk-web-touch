@@ -1,0 +1,17 @@
+{
+  "name": "RustDesk Touch Web",
+  "short_name": "RustDesk Touch",
+  "description": "Universal RustDesk Web Client optimized for iPad, Tablet, and Mobile touchscreens",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#fafafa",
+  "theme_color": "#111111",
+  "orientation": "any",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}
