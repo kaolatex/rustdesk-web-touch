@@ -52,6 +52,7 @@ export class RustDeskWebClient {
   private lastVideoFrames = 0;
   private lastPingAt = 0;
   private latencyMs = 0;
+  private routeLabel = 'P2P';
   private isDemo = false;
   private closed = false;
   private lastMoveSentAt = 0;
@@ -146,7 +147,27 @@ export class RustDeskWebClient {
           this.remoteHeight = msg.height;
         }
         this.callbacks.onPhaseChange('authenticating', 'กำลังจับคู่เส้นทาง P2P UDP...');
-        await this.pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp });
+        // Prioritize IPv4 private LAN host candidates (192.168.x.x / 10.x.x.x) over IPv6/srflx
+        // so Safari/Chrome on the same Wi-Fi picks 2-4ms L2 IPv4 LAN instead of slow IPv6/NAT routing.
+        const prioritizedSdp = msg.sdp
+          .split('\r\n')
+          .map((line) => {
+            if (!line.startsWith('a=candidate:')) return line;
+            const parts = line.split(' ');
+            // Format: a=candidate:<foundation> <comp> <proto> <priority> <ip> <port> typ <type> ...
+            if (parts.length >= 8 && parts[7] === 'host') {
+              const ip = parts[4];
+              const isIPv6 = ip.includes(':');
+              if (isIPv6) {
+                parts[3] = '1900000000';
+                return parts.join(' ');
+              }
+            }
+            return line;
+          })
+          .join('\r\n');
+
+        await this.pc.setRemoteDescription({ type: 'answer', sdp: prioritizedSdp });
         window.clearTimeout(connectTimeout);
         return;
       }
@@ -342,6 +363,42 @@ export class RustDeskWebClient {
           ? this.dc
           : null;
 
+      if (!this.isDemo && this.pc) {
+        // Read kernel-level WebRTC ICE RTT & selected route (IPv4 LAN / IPv6 / NAT)
+        void this.pc.getStats().then((report) => {
+          const candidates = new Map<string, { address?: string; candidateType?: string }>();
+          report.forEach((stat) => {
+            if (stat.type === 'remote-candidate') {
+              candidates.set(stat.id, {
+                address: stat.address || stat.ip,
+                candidateType: stat.candidateType,
+              });
+            }
+          });
+          report.forEach((stat) => {
+            if (
+              stat.type === 'candidate-pair' &&
+              (stat.nominated || stat.state === 'succeeded') &&
+              typeof stat.currentRoundTripTime === 'number'
+            ) {
+              this.latencyMs = Math.max(0, Math.round(stat.currentRoundTripTime * 1000));
+              const rc = candidates.get(stat.remoteCandidateId);
+              if (rc?.address) {
+                if (rc.candidateType === 'relay') this.routeLabel = 'Relay';
+                else if (rc.address.includes(':')) this.routeLabel = 'IPv6 P2P';
+                else if (
+                  rc.address.startsWith('192.168.') ||
+                  rc.address.startsWith('10.') ||
+                  rc.address.startsWith('172.')
+                )
+                  this.routeLabel = 'LAN P2P';
+                else this.routeLabel = 'NAT P2P';
+              }
+            }
+          });
+        });
+      }
+
       if (pingChannel) {
         this.lastPingAt = performance.now();
         pingChannel.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
@@ -355,7 +412,7 @@ export class RustDeskWebClient {
         fps,
         latencyMs: this.latencyMs,
         codec: this.isDemo ? 'Sandbox Canvas' : 'WebRTC P2P',
-        serverLabel: this.isDemo ? 'Touch Sandbox' : 'Direct P2P UDP',
+        serverLabel: this.isDemo ? 'Touch Sandbox' : this.routeLabel,
         isDemo: this.isDemo,
       });
     }, 1000);

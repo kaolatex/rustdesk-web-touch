@@ -195,6 +195,12 @@ export const RemoteSession: React.FC<RemoteSessionProps> = ({
         <span>{stats.fps} fps</span>
         <span style={{ opacity: 0.45 }}>•</span>
         <span>{stats.latencyMs} ms</span>
+        {!params.demoMode && (
+          <>
+            <span style={{ opacity: 0.45 }}>•</span>
+            <span>{stats.serverLabel}</span>
+          </>
+        )}
       </div>
 
       {/* Gesture Toast */}
