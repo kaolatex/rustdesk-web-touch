@@ -97,7 +97,10 @@ def _install_fast_h264_encoder():
                     "preset": "ultrafast",
                     "tune": "zerolatency",
                     "level": "41",
-                    "threads": "2",
+                    "sliced-threads": "1",
+                    "rc-lookahead": "0",
+                    "sync-lookahead": "0",
+                    "bframes": "0",
                 }
                 codec.profile = "Baseline"
 
@@ -461,20 +464,24 @@ class DesktopVideoTrack(VideoStreamTrack):
         if self.out_w != self.src_w or self.out_h != self.src_h:
             img = Image.frombytes("RGB", raw.size, bgra, "raw", "BGRX")
             img = img.resize((self.out_w, self.out_h), Image.Resampling.BILINEAR)
-            frame = av.VideoFrame.from_image(img)
+            frame = av.VideoFrame.from_image(img).reformat(format="yuv420p")
         else:
             arr = np.frombuffer(bgra, dtype=np.uint8).reshape((self.src_h, self.src_w, 4))
-            frame = av.VideoFrame.from_ndarray(arr, format="bgra")
+            frame = av.VideoFrame.from_ndarray(arr, format="bgra").reformat(format="yuv420p")
         self._last_frame = frame
         return frame
 
     async def recv(self) -> av.VideoFrame:
-        now = time.perf_counter()
-        is_idle = (now - self._last_activity) > 0.45
+        t0 = time.perf_counter()
+        is_idle = (t0 - self._last_activity) > 0.45
         target_fps = self.idle_fps if is_idle else self.active_fps
-        await asyncio.sleep(1.0 / target_fps)
 
         frame = await asyncio.to_thread(self._grab_frame)
+        # Always yield to event loop so DataChannel ping/mouse/key never wait behind video frames
+        elapsed = time.perf_counter() - t0
+        sleep_time = max(0.008, (1.0 / target_fps) - elapsed)
+        await asyncio.sleep(sleep_time)
+
         pts_ms = int((time.perf_counter() - self._start) * 90000)
         frame.pts = pts_ms
         frame.time_base = fractions.Fraction(1, 90000)
@@ -812,9 +819,25 @@ class TouchDeskHostApp:
         actions = tk.Frame(card, bg="#FFFFFF")
         actions.pack(fill="x", pady=(4, 0))
 
+        cur_mode = "1080p" if int(self.cfg.get("max_width", 1920)) >= 1920 else "720p"
+        self.quality_btn = tk.Button(
+            actions,
+            text=f"Quality: {cur_mode}",
+            command=self._toggle_quality,
+            bg="#F0F0ED",
+            fg="#141413",
+            activebackground="#E7E7E3",
+            relief="flat",
+            padx=10,
+            pady=7,
+            font=("Segoe UI", 9),
+            cursor="hand2",
+        )
+        self.quality_btn.pack(side="left", padx=(0, 6))
+
         tk.Button(
             actions,
-            text="Hide to System Tray",
+            text="Tray",
             command=self.hide_to_tray,
             bg="#F0F0ED",
             fg="#141413",
@@ -889,6 +912,18 @@ class TouchDeskHostApp:
             self.cfg["password"] = new_pw
             save_config(self.cfg)
             self.pw_var.set(new_pw)
+
+    def _toggle_quality(self):
+        cur = int(self.cfg.get("max_width", 1920))
+        if cur >= 1920:
+            self.cfg["max_width"] = 1280
+            self.cfg["fps"] = 30
+            self.quality_btn.config(text="Quality: 720p")
+        else:
+            self.cfg["max_width"] = 1920
+            self.cfg["fps"] = 30
+            self.quality_btn.config(text="Quality: 1080p")
+        save_config(self.cfg)
 
     def _start_tray(self):
         menu = pystray.Menu(
