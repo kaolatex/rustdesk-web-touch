@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { ChevronDown, ChevronUp, X } from 'lucide-react';
 import type { KeyDefinition, KeyInputPacket, ModifierKey } from '../types/rustdesk';
+import { MESSAGES } from '../i18n/messages';
 import {
   COMPACT_MODIFIERS,
   FULL_KEYBOARD_ROWS,
@@ -70,14 +71,17 @@ export const VirtualKeyboardOverlay: React.FC<VirtualKeyboardOverlayProps> = ({
 
   const handleShortcut = (label: string, keys: string[]) => {
     onKeyPacket({ type: 'combo', comboKeys: keys });
-    onGestureToast?.(`Sent ${label}`);
+    onGestureToast?.(MESSAGES.gestures.toasts.shortcutSent(label));
   };
 
   return (
     <div
       className="vkb-container"
       onTouchStart={(e) => e.stopPropagation()}
-      onMouseDown={(e) => e.stopPropagation()}
+      onMouseDown={(e) => {
+        e.stopPropagation();
+        e.preventDefault();
+      }}
     >
       {/* Top Bar: Mode Switch & Collapse */}
       <div className="vkb-header">
@@ -85,23 +89,26 @@ export const VirtualKeyboardOverlay: React.FC<VirtualKeyboardOverlayProps> = ({
           <button
             type="button"
             className={`vkb-tab ${!expanded ? 'active' : ''}`}
+            onMouseDown={(e) => e.preventDefault()}
             onClick={() => setExpanded(false)}
           >
-            Shortcuts & Fn
+            {MESSAGES.keyboard.tabShortcutsFn}
           </button>
           <button
             type="button"
             className={`vkb-tab ${expanded ? 'active' : ''}`}
+            onMouseDown={(e) => e.preventDefault()}
             onClick={() => setExpanded(true)}
           >
-            Full Windows KB
+            {MESSAGES.keyboard.tabFullWindows}
           </button>
           <button
             type="button"
             className={`vkb-tab ${showFnRow ? 'active' : ''}`}
+            onMouseDown={(e) => e.preventDefault()}
             onClick={() => setShowFnRow((v) => !v)}
           >
-            F1–F12
+            {MESSAGES.keyboard.toggleFnRow}
           </button>
         </div>
 
@@ -109,16 +116,21 @@ export const VirtualKeyboardOverlay: React.FC<VirtualKeyboardOverlayProps> = ({
           <button
             type="button"
             className="vkb-tab"
+            onMouseDown={(e) => e.preventDefault()}
             onClick={() => setExpanded((v) => !v)}
-            title={expanded ? 'Compact view' : 'Expand full keyboard'}
+            title={
+              expanded ? MESSAGES.keyboard.compactView : MESSAGES.keyboard.expandView
+            }
           >
             {expanded ? <ChevronDown size={14} /> : <ChevronUp size={14} />}
           </button>
           <button
             type="button"
             className="vkb-tab"
+            onMouseDown={(e) => e.preventDefault()}
             onClick={onClose}
-            aria-label="Close virtual keyboard"
+            aria-label={MESSAGES.keyboard.closeVirtualKeyboard}
+            title={MESSAGES.keyboard.closeVirtualKeyboard}
           >
             <X size={14} />
           </button>
@@ -132,7 +144,11 @@ export const VirtualKeyboardOverlay: React.FC<VirtualKeyboardOverlayProps> = ({
             key={preset.id}
             type="button"
             className="vkb-key shortcut"
-            title={preset.description}
+            onMouseDown={(e) => e.preventDefault()}
+            title={MESSAGES.keyboard.sendShortcutTooltip(
+              preset.label,
+              preset.description
+            )}
             onClick={() => handleShortcut(preset.label, preset.keys)}
           >
             {preset.label}

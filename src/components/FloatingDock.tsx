@@ -12,8 +12,14 @@ import {
   X,
   ChevronRight,
   SlidersHorizontal,
+  Activity,
+  Clipboard,
+  Upload,
+  Download,
+  MonitorSmartphone,
 } from 'lucide-react';
 import type { FitMode, MouseMode, ResolutionMode } from '../types/rustdesk';
+import { MESSAGES } from '../i18n/messages';
 
 interface FloatingDockProps {
   mouseMode: MouseMode;
@@ -21,6 +27,11 @@ interface FloatingDockProps {
   resolutionMode: ResolutionMode;
   nativeKeyboardActive: boolean;
   virtualKeyboardOpen: boolean;
+  telemetryOpen: boolean;
+  viewportHeight: number;
+  viewportOffsetTop: number;
+  displayIndex?: number;
+  displayCount?: number;
   onToggleMouseMode: () => void;
   onLeftClick: () => void;
   onRightClick: () => void;
@@ -28,6 +39,10 @@ interface FloatingDockProps {
   onToggleVirtualKeyboard: () => void;
   onCycleFitMode: () => void;
   onCycleResolution: () => void;
+  onToggleTelemetry: () => void;
+  onSwitchDisplay?: () => void;
+  onSendClipboard: () => void;
+  onReceiveClipboard: () => void;
   onPreserveKeyboard?: () => void;
   onDisconnect: () => void;
 }
@@ -38,6 +53,11 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
   resolutionMode,
   nativeKeyboardActive,
   virtualKeyboardOpen,
+  telemetryOpen,
+  viewportHeight,
+  viewportOffsetTop,
+  displayIndex = 0,
+  displayCount = 1,
   onToggleMouseMode,
   onLeftClick,
   onRightClick,
@@ -45,13 +65,19 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
   onToggleVirtualKeyboard,
   onCycleFitMode,
   onCycleResolution,
+  onToggleTelemetry,
+  onSwitchDisplay,
+  onSendClipboard,
+  onReceiveClipboard,
   onPreserveKeyboard,
   onDisconnect,
 }) => {
   const dockRef = useRef<HTMLElement | null>(null);
   const [pos, setPos] = useState<{ x: number; y: number }>({ x: 16, y: 72 });
+  const preferredYRef = useRef<number | null>(null);
   const [collapsed, setCollapsed] = useState(false);
   const [showGuide, setShowGuide] = useState(false);
+  const [showClipboard, setShowClipboard] = useState(false);
 
   const dragState = useRef<{
     dragging: boolean;
@@ -62,61 +88,78 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
     offsetY: number;
   }>({ dragging: false, moved: false, startX: 0, startY: 0, offsetX: 0, offsetY: 0 });
 
+  const getBounds = () => {
+    const dockW = dockRef.current?.offsetWidth ?? (collapsed ? 46 : 480);
+    const dockH = dockRef.current?.offsetHeight ?? 54;
+    const minY = 8;
+    const maxY = Math.max(minY, viewportHeight - dockH - 10);
+    const maxX = Math.max(8, window.innerWidth - dockW - 8);
+    return { dockW, dockH, minY, maxY, maxX };
+  };
+
   // Place dock centered near bottom on initial mount
   useEffect(() => {
-    const dockW = dockRef.current?.offsetWidth ?? 460;
+    const dockW = dockRef.current?.offsetWidth ?? 480;
+    const dockH = dockRef.current?.offsetHeight ?? 54;
     const x = Math.max(12, Math.round((window.innerWidth - dockW) / 2));
-    const y = Math.max(64, window.innerHeight - 86);
+    const y = Math.max(48, viewportHeight - dockH - 18);
+    preferredYRef.current = y;
     setPos({ x, y });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Re-clamp position whenever dock expands/collapses so it never clips off-screen
+  // Re-clamp position whenever dock expands/collapses or visualViewport height changes (e.g. iOS keyboard)
   useEffect(() => {
     const raf = window.requestAnimationFrame(() => {
-      const dockW = dockRef.current?.offsetWidth ?? 52;
-      const dockH = dockRef.current?.offsetHeight ?? 52;
-      setPos((prev) => ({
-        x: Math.max(8, Math.min(window.innerWidth - dockW - 8, prev.x)),
-        y: Math.max(8, Math.min(window.innerHeight - dockH - 8, prev.y)),
-      }));
+      const { minY, maxY, maxX } = getBounds();
+      setPos((prev) => {
+        const targetY = preferredYRef.current ?? prev.y;
+        return {
+          x: Math.max(8, Math.min(maxX, prev.x)),
+          y: Math.max(minY, Math.min(maxY, targetY)),
+        };
+      });
     });
     return () => window.cancelAnimationFrame(raf);
-  }, [collapsed]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [collapsed, viewportHeight, displayCount]);
 
   const clampPosition = (x: number, y: number) => {
-    const dockW = dockRef.current?.offsetWidth ?? 52;
-    const dockH = dockRef.current?.offsetHeight ?? 52;
+    const { minY, maxY, maxX } = getBounds();
     return {
-      x: Math.max(8, Math.min(window.innerWidth - dockW - 8, x)),
-      y: Math.max(8, Math.min(window.innerHeight - dockH - 8, y)),
+      x: Math.max(8, Math.min(maxX, x)),
+      y: Math.max(minY, Math.min(maxY, y)),
     };
   };
 
   const handleDragStart = (e: React.PointerEvent<HTMLElement>) => {
     e.stopPropagation();
     e.currentTarget.setPointerCapture(e.pointerId);
+    const localY = e.clientY - viewportOffsetTop;
     dragState.current = {
       dragging: true,
       moved: false,
       startX: e.clientX,
-      startY: e.clientY,
+      startY: localY,
       offsetX: e.clientX - pos.x,
-      offsetY: e.clientY - pos.y,
+      offsetY: localY - pos.y,
     };
   };
 
   const handleDragMove = (e: React.PointerEvent<HTMLElement>) => {
     if (!dragState.current.dragging) return;
     e.stopPropagation();
+    const localY = e.clientY - viewportOffsetTop;
     if (
-      Math.hypot(e.clientX - dragState.current.startX, e.clientY - dragState.current.startY) > 6
+      Math.hypot(e.clientX - dragState.current.startX, localY - dragState.current.startY) > 6
     ) {
       dragState.current.moved = true;
     }
     const next = clampPosition(
       e.clientX - dragState.current.offsetX,
-      e.clientY - dragState.current.offsetY
+      localY - dragState.current.offsetY
     );
+    preferredYRef.current = next.y;
     setPos(next);
   };
 
@@ -137,8 +180,14 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
     e.preventDefault();
   };
 
-  const fitLabel = fitMode === 'contain' ? 'Fit' : fitMode === 'cover' ? 'Fill' : '1:1';
-  const resLabel = resolutionMode === 'auto' ? 'Auto' : resolutionMode;
+  const fitLabel =
+    fitMode === 'contain'
+      ? MESSAGES.dock.fitContainShort
+      : fitMode === 'cover'
+      ? MESSAGES.dock.fitCoverShort
+      : MESSAGES.dock.fitNativeShort;
+  const resLabel =
+    resolutionMode === 'auto' ? MESSAGES.dock.resolutionAutoShort : resolutionMode;
 
   return (
     <>
@@ -150,7 +199,8 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
           type="button"
           className="floating-dock-collapsed"
           style={{ left: pos.x, top: pos.y }}
-          title="ขยายแถบเครื่องมือ (ลากย้ายมุมจอได้)"
+          title={MESSAGES.dock.expandDock}
+          aria-label={MESSAGES.dock.expandDock}
           onTouchStart={(e) => e.stopPropagation()}
           onMouseDown={(e) => {
             e.stopPropagation();
@@ -182,7 +232,7 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
           {/* Drag Handle */}
           <div
             className="dock-drag-handle"
-            title="ลากย้ายแถบเครื่องมือ"
+            title={MESSAGES.dock.dragHandle}
             onPointerDown={handleDragStart}
             onPointerMove={handleDragMove}
             onPointerUp={(e) => handleDragEnd(e, false)}
@@ -195,15 +245,20 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
           <button
             type="button"
             className={`dock-btn ${mouseMode === 'trackpad' ? 'active' : ''}`}
+            onMouseDown={keepFocus}
             onClick={onToggleMouseMode}
             title={
               mouseMode === 'trackpad'
-                ? 'โหมด Trackpad (แตะเพื่อสลับเป็น Direct Touch)'
-                : 'โหมด Direct Touch (แตะเพื่อสลับเป็น Trackpad)'
+                ? MESSAGES.dock.switchToDirectTouch
+                : MESSAGES.dock.switchToTrackpad
             }
           >
             {mouseMode === 'trackpad' ? <MousePointer2 size={15} /> : <Hand size={15} />}
-            <span>{mouseMode === 'trackpad' ? 'Trackpad' : 'Touch'}</span>
+            <span>
+              {mouseMode === 'trackpad'
+                ? MESSAGES.dock.trackpadShort
+                : MESSAGES.dock.directTouchShort}
+            </span>
           </button>
 
           <div className="dock-divider" />
@@ -212,16 +267,20 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
           <button
             type="button"
             className="dock-btn"
+            onMouseDown={keepFocus}
             onClick={onLeftClick}
-            title="คลิกซ้าย"
+            title={MESSAGES.dock.leftClick}
+            aria-label={MESSAGES.dock.leftClick}
           >
             L
           </button>
           <button
             type="button"
             className="dock-btn"
+            onMouseDown={keepFocus}
             onClick={onRightClick}
-            title="คลิกขวา"
+            title={MESSAGES.dock.rightClick}
+            aria-label={MESSAGES.dock.rightClick}
           >
             R
           </button>
@@ -232,8 +291,18 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
           <button
             type="button"
             className={`dock-btn ${nativeKeyboardActive ? 'active' : ''}`}
+            onMouseDown={keepFocus}
             onClick={onToggleNativeKeyboard}
-            title="เปิดคีย์บอร์ดระบบ iPadOS / มือถือ (ไทย/อังกฤษ)"
+            title={
+              nativeKeyboardActive
+                ? MESSAGES.dock.closeNativeKeyboard
+                : MESSAGES.dock.openNativeKeyboard
+            }
+            aria-label={
+              nativeKeyboardActive
+                ? MESSAGES.dock.closeNativeKeyboard
+                : MESSAGES.dock.openNativeKeyboard
+            }
           >
             <Keyboard size={16} />
           </button>
@@ -242,20 +311,47 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
           <button
             type="button"
             className={`dock-btn ${virtualKeyboardOpen ? 'active' : ''}`}
+            onMouseDown={keepFocus}
             onClick={onToggleVirtualKeyboard}
-            title="เปิดแผงคีย์ลัด / F1–F12 / คีย์บอร์ด Windows"
+            title={
+              virtualKeyboardOpen
+                ? MESSAGES.dock.closeVirtualKeyboard
+                : MESSAGES.dock.openVirtualKeyboard
+            }
+            aria-label={
+              virtualKeyboardOpen
+                ? MESSAGES.dock.closeVirtualKeyboard
+                : MESSAGES.dock.openVirtualKeyboard
+            }
           >
             <Command size={15} />
           </button>
 
           <div className="dock-divider" />
 
+          {/* Multi-Monitor Switcher (shown only when host has > 1 display) */}
+          {displayCount > 1 && onSwitchDisplay && (
+            <button
+              type="button"
+              className="dock-btn"
+              onMouseDown={keepFocus}
+              onClick={onSwitchDisplay}
+              title={MESSAGES.dock.switchDisplay}
+              aria-label={MESSAGES.dock.switchDisplay}
+            >
+              <MonitorSmartphone size={14} />
+              <span>{`${MESSAGES.dock.displayShort(displayIndex)}/${displayCount}`}</span>
+            </button>
+          )}
+
           {/* Live Resolution Switcher (Auto / 1080p / 720p / 540p) */}
           <button
             type="button"
             className="dock-btn"
+            onMouseDown={keepFocus}
             onClick={onCycleResolution}
-            title="สลับความละเอียดภาพทันที (Auto / 1080p / 720p / 540p)"
+            title={MESSAGES.dock.adjustResolution}
+            aria-label={MESSAGES.dock.adjustResolution}
           >
             <Monitor size={14} />
             <span>{resLabel}</span>
@@ -265,19 +361,61 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
           <button
             type="button"
             className="dock-btn"
+            onMouseDown={keepFocus}
             onClick={onCycleFitMode}
-            title="สลับขนาดหน้าจอ (Fit / Fill / 1:1)"
+            title={MESSAGES.dock.cycleFitMode}
+            aria-label={MESSAGES.dock.cycleFitMode}
           >
             <Maximize2 size={14} />
             <span>{fitLabel}</span>
+          </button>
+
+          {/* Clipboard Sync Popover Trigger */}
+          <button
+            type="button"
+            className={`dock-btn ${showClipboard ? 'active' : ''}`}
+            onMouseDown={keepFocus}
+            onClick={() => {
+              setShowGuide(false);
+              setShowClipboard((v) => !v);
+            }}
+            title={MESSAGES.dock.syncClipboard}
+            aria-label={MESSAGES.dock.syncClipboard}
+          >
+            <Clipboard size={15} />
+          </button>
+
+          {/* Real-Time Telemetry HUD Toggle */}
+          <button
+            type="button"
+            className={`dock-btn ${telemetryOpen ? 'active' : ''}`}
+            onMouseDown={keepFocus}
+            onClick={onToggleTelemetry}
+            title={
+              telemetryOpen ? MESSAGES.dock.hideTelemetry : MESSAGES.dock.showTelemetry
+            }
+            aria-label={
+              telemetryOpen ? MESSAGES.dock.hideTelemetry : MESSAGES.dock.showTelemetry
+            }
+          >
+            <Activity size={15} />
           </button>
 
           {/* Gesture Help Popover */}
           <button
             type="button"
             className={`dock-btn ${showGuide ? 'active' : ''}`}
-            onClick={() => setShowGuide((v) => !v)}
-            title="วิธีใช้คำสั่งนิ้ว"
+            onMouseDown={keepFocus}
+            onClick={() => {
+              setShowClipboard(false);
+              setShowGuide((v) => !v);
+            }}
+            title={
+              showGuide ? MESSAGES.dock.hideGestureGuide : MESSAGES.dock.showGestureGuide
+            }
+            aria-label={
+              showGuide ? MESSAGES.dock.hideGestureGuide : MESSAGES.dock.showGestureGuide
+            }
           >
             <HelpCircle size={15} />
           </button>
@@ -293,12 +431,14 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
             onClick={() => {
               const kbWasOpen = nativeKeyboardActive;
               setShowGuide(false);
+              setShowClipboard(false);
               setCollapsed(true);
               if (kbWasOpen) {
                 window.setTimeout(() => onPreserveKeyboard?.(), 20);
               }
             }}
-            title="พับเก็บแถบเครื่องมือ"
+            title={MESSAGES.dock.collapseDock}
+            aria-label={MESSAGES.dock.collapseDock}
           >
             <ChevronRight size={16} />
           </button>
@@ -307,14 +447,68 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
           <button
             type="button"
             className="dock-btn danger"
+            onMouseDown={keepFocus}
             onClick={onDisconnect}
-            title="ตัดการเชื่อมต่อ"
+            title={MESSAGES.dock.disconnect}
+            aria-label={MESSAGES.dock.disconnect}
           >
             <Power size={15} />
           </button>
         </div>
       )}
 
+      {/* Clipboard Sync Popover */}
+      {showClipboard && !collapsed && (
+        <div
+          className="clipboard-popover"
+          onTouchStart={(e) => e.stopPropagation()}
+          onMouseDown={(e) => {
+            e.stopPropagation();
+            e.preventDefault();
+          }}
+        >
+          <div className="gesture-popover-head">
+            <span>{MESSAGES.clipboard.menuTitle}</span>
+            <button
+              type="button"
+              className="vkb-tab"
+              onMouseDown={keepFocus}
+              onClick={() => setShowClipboard(false)}
+              aria-label={MESSAGES.dock.syncClipboard}
+            >
+              <X size={13} />
+            </button>
+          </div>
+          <div className="clipboard-actions">
+            <button
+              type="button"
+              className="clipboard-action-btn"
+              onMouseDown={keepFocus}
+              onClick={() => {
+                setShowClipboard(false);
+                onSendClipboard();
+              }}
+            >
+              <Upload size={14} />
+              <span>{MESSAGES.clipboard.sendButton}</span>
+            </button>
+            <button
+              type="button"
+              className="clipboard-action-btn"
+              onMouseDown={keepFocus}
+              onClick={() => {
+                setShowClipboard(false);
+                onReceiveClipboard();
+              }}
+            >
+              <Download size={14} />
+              <span>{MESSAGES.clipboard.pullButton}</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Gesture Cheat-Sheet Popover */}
       {showGuide && !collapsed && (
         <div
           className="gesture-popover"
@@ -325,36 +519,37 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
           }}
         >
           <div className="gesture-popover-head">
-            <span>วิธีควบคุมด้วยนิ้ว (Trackpad)</span>
+            <span>{MESSAGES.gestures.guideTitle}</span>
             <button
               type="button"
               className="vkb-tab"
+              onMouseDown={keepFocus}
               onClick={() => setShowGuide(false)}
-              aria-label="ปิดคำแนะนำ"
+              aria-label={MESSAGES.gestures.closeGuide}
             >
               <X size={13} />
             </button>
           </div>
           <div className="gesture-list">
             <div>
-              <strong>ลาก 1 นิ้ว</strong>
-              เลื่อนลูกศรเมาส์
+              <strong>{MESSAGES.gestures.items.oneFingerMove.gesture}</strong>
+              {MESSAGES.gestures.items.oneFingerMove.action}
             </div>
             <div>
-              <strong>แตะ 1 นิ้ว</strong>
-              คลิกซ้าย
+              <strong>{MESSAGES.gestures.items.oneFingerTap.gesture}</strong>
+              {MESSAGES.gestures.items.oneFingerTap.action}
             </div>
             <div>
-              <strong>แตะ 2 นิ้ว</strong>
-              คลิกขวา
+              <strong>{MESSAGES.gestures.items.twoFingerTap.gesture}</strong>
+              {MESSAGES.gestures.items.twoFingerTap.action}
             </div>
             <div>
-              <strong>ลาก 2 นิ้วขึ้น-ลง</strong>
-              Scroll หน้าจอ
+              <strong>{MESSAGES.gestures.items.twoFingerScroll.gesture}</strong>
+              {MESSAGES.gestures.items.twoFingerScroll.action}
             </div>
             <div style={{ gridColumn: '1 / -1' }}>
-              <strong>แตะ 2 ครั้งแล้วลาก</strong>
-              คลิกค้างลากคลุมดำ / ลากหน้าต่าง
+              <strong>{MESSAGES.gestures.items.doubleTapDrag.gesture}</strong>
+              {MESSAGES.gestures.items.doubleTapDrag.action}
             </div>
           </div>
         </div>

@@ -3,10 +3,14 @@ node_modules/
 
 # Build output
 dist/
+dist-release/
 host-agent/build/
 host-agent/dist/
 host-agent/dist-release/
 host-agent/*.spec
+**/__pycache__/
+*.pyc
+tsconfig.tsbuildinfo
 
 # Logs
 *.log

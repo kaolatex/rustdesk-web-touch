@@ -6,8 +6,9 @@ import {
   ArrowRight,
   Trash2,
   KeyRound,
-  Play,
   Download,
+  SlidersHorizontal,
+  RotateCcw,
 } from 'lucide-react';
 import type { ConnectionParams, SavedHost } from '../types/rustdesk';
 import {
@@ -15,23 +16,44 @@ import {
   formatRemoteId,
   normalizeRemoteId,
 } from '../utils/storage';
+import {
+  HOST_DOWNLOAD_URL,
+  MESSAGES,
+  SANDBOX_PATH,
+} from '../i18n/messages';
+
+const CUSTOM_GATEWAY_KEY = 'touchdesk_signal_gateway_v12';
+
+function loadSavedGateway(): string {
+  try {
+    return localStorage.getItem(CUSTOM_GATEWAY_KEY) ?? '';
+  } catch {
+    return '';
+  }
+}
 
 interface ConnectionHubProps {
   savedHosts: SavedHost[];
   onConnect: (params: ConnectionParams) => void;
   onDeleteHost: (remoteId: string) => void;
+  onOpenSandbox: () => void;
 }
 
 export const ConnectionHub: React.FC<ConnectionHubProps> = ({
   savedHosts,
   onConnect,
   onDeleteHost,
+  onOpenSandbox,
 }) => {
   const [remoteId, setRemoteId] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [rememberPassword, setRememberPassword] = useState(true);
   const [formError, setFormError] = useState<string | null>(null);
+
+  const [showServerPanel, setShowServerPanel] = useState(false);
+  const [wsGatewayUrl, setWsGatewayUrl] = useState<string>(() => loadSavedGateway());
+  const [serverNotice, setServerNotice] = useState<string | null>(null);
 
   // Support optional 1-click query prefill (?id=...&pw=...)
   useEffect(() => {
@@ -48,11 +70,39 @@ export const ConnectionHub: React.FC<ConnectionHubProps> = ({
     if (formError) setFormError(null);
   };
 
+  const buildServerConfig = () => ({
+    ...DEFAULT_SERVER_CONFIG,
+    wsGatewayUrl: wsGatewayUrl.trim(),
+  });
+
+  const handleSaveGateway = () => {
+    const clean = wsGatewayUrl.trim();
+    try {
+      if (clean) localStorage.setItem(CUSTOM_GATEWAY_KEY, clean);
+      else localStorage.removeItem(CUSTOM_GATEWAY_KEY);
+    } catch {
+      // Ignore storage errors
+    }
+    setServerNotice(MESSAGES.hub.serverSavedNotice);
+    window.setTimeout(() => setServerNotice(null), 2200);
+  };
+
+  const handleResetGateway = () => {
+    setWsGatewayUrl('');
+    try {
+      localStorage.removeItem(CUSTOM_GATEWAY_KEY);
+    } catch {
+      // Ignore storage errors
+    }
+    setServerNotice(MESSAGES.hub.serverSavedNotice);
+    window.setTimeout(() => setServerNotice(null), 2200);
+  };
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const cleanId = normalizeRemoteId(remoteId);
     if (!cleanId) {
-      setFormError('กรุณากรอก Remote ID');
+      setFormError(MESSAGES.errors.invalidId);
       return;
     }
     setFormError(null);
@@ -60,7 +110,7 @@ export const ConnectionHub: React.FC<ConnectionHubProps> = ({
       remoteId: cleanId,
       password,
       rememberPassword,
-      server: { ...DEFAULT_SERVER_CONFIG },
+      server: buildServerConfig(),
       demoMode: false,
     });
   };
@@ -71,19 +121,12 @@ export const ConnectionHub: React.FC<ConnectionHubProps> = ({
       password: host.password ?? '',
       alias: host.alias,
       rememberPassword: host.rememberPassword,
-      server: { ...DEFAULT_SERVER_CONFIG },
+      server: {
+        ...DEFAULT_SERVER_CONFIG,
+        ...host.server,
+        wsGatewayUrl: wsGatewayUrl.trim() || host.server?.wsGatewayUrl || '',
+      },
       demoMode: false,
-    });
-  };
-
-  const handleLaunchDemo = () => {
-    onConnect({
-      remoteId: '000000000',
-      password: '',
-      alias: 'Touch Sandbox',
-      rememberPassword: false,
-      server: { ...DEFAULT_SERVER_CONFIG },
-      demoMode: true,
     });
   };
 
@@ -97,22 +140,25 @@ export const ConnectionHub: React.FC<ConnectionHubProps> = ({
               <Monitor size={18} strokeWidth={2} />
             </div>
             <div>
-              <h1 className="hub-title">TouchDesk</h1>
-              <p className="hub-subtitle">รีโมตคอมสำหรับ iPad และมือถือ</p>
+              <h1 className="hub-title">
+                {MESSAGES.brand.title}{' '}
+                <span className="hub-version-badge">{MESSAGES.brand.versionBadge}</span>
+              </h1>
+              <p className="hub-subtitle">{MESSAGES.brand.subtitle}</p>
             </div>
           </div>
 
           <div className="server-indicator" style={{ cursor: 'default' }}>
             <span className="server-dot" />
-            <span>WebRTC P2P</span>
+            <span>{MESSAGES.brand.protocolBadge}</span>
           </div>
         </header>
 
-        {/* Clean 2-Field Connection Card — Just Remote ID & Password */}
+        {/* Clean 2-Field Connection Card — Remote ID & Password */}
         <form className="connect-card" onSubmit={handleSubmit}>
           <div className="field">
             <label className="field-label" htmlFor="remote-id">
-              Remote ID
+              {MESSAGES.hub.remoteIdLabel}
             </label>
             <input
               id="remote-id"
@@ -120,7 +166,7 @@ export const ConnectionHub: React.FC<ConnectionHubProps> = ({
               inputMode="numeric"
               autoComplete="off"
               autoFocus
-              placeholder="127 118 110"
+              placeholder={MESSAGES.hub.remoteIdPlaceholder}
               className="field-input id-input"
               value={remoteId}
               onChange={(e) => handleIdChange(e.target.value)}
@@ -129,14 +175,14 @@ export const ConnectionHub: React.FC<ConnectionHubProps> = ({
 
           <div className="field">
             <label className="field-label" htmlFor="remote-password">
-              รหัสผ่าน
+              {MESSAGES.hub.passwordLabel}
             </label>
             <div className="input-box">
               <input
                 id="remote-password"
                 type={showPassword ? 'text' : 'password'}
                 autoComplete="current-password"
-                placeholder="กรอกรหัสผ่านของเครื่องปลายทาง"
+                placeholder={MESSAGES.hub.passwordPlaceholder}
                 className="field-input"
                 style={{ paddingRight: 46 }}
                 value={password}
@@ -146,7 +192,9 @@ export const ConnectionHub: React.FC<ConnectionHubProps> = ({
                 type="button"
                 className="input-action"
                 onClick={() => setShowPassword((v) => !v)}
-                aria-label={showPassword ? 'ซ่อนรหัสผ่าน' : 'แสดงรหัสผ่าน'}
+                aria-label={
+                  showPassword ? MESSAGES.hub.hidePassword : MESSAGES.hub.showPassword
+                }
               >
                 {showPassword ? <EyeOff size={18} /> : <Eye size={18} />}
               </button>
@@ -160,27 +208,75 @@ export const ConnectionHub: React.FC<ConnectionHubProps> = ({
                 checked={rememberPassword}
                 onChange={(e) => setRememberPassword(e.target.checked)}
               />
-              <span>จำเครื่องนี้ไว้เชื่อมต่อครั้งหน้า</span>
+              <span>{MESSAGES.hub.rememberDevice}</span>
             </label>
+
+            <button
+              type="button"
+              className="link-btn"
+              onClick={() => setShowServerPanel((v) => !v)}
+            >
+              <SlidersHorizontal size={13} />
+              <span>
+                {showServerPanel
+                  ? MESSAGES.hub.hideServerSettingsButton
+                  : MESSAGES.hub.serverSettingsButton}
+              </span>
+            </button>
           </div>
+
+          {showServerPanel && (
+            <div className="server-panel">
+              <div className="field">
+                <label className="field-label" htmlFor="signal-gateway">
+                  {MESSAGES.hub.serverGatewayLabel}
+                </label>
+                <input
+                  id="signal-gateway"
+                  type="url"
+                  className="field-input compact"
+                  placeholder={MESSAGES.hub.serverGatewayPlaceholder}
+                  value={wsGatewayUrl}
+                  onChange={(e) => setWsGatewayUrl(e.target.value)}
+                />
+              </div>
+
+              <div className="server-panel-actions">
+                <button
+                  type="button"
+                  className="btn-quiet"
+                  style={{ height: 36, fontSize: 13 }}
+                  onClick={handleSaveGateway}
+                >
+                  {MESSAGES.hub.saveServerSettingsButton}
+                </button>
+                <button
+                  type="button"
+                  className="btn-quiet"
+                  style={{ height: 36, fontSize: 13 }}
+                  onClick={handleResetGateway}
+                >
+                  <RotateCcw size={13} />
+                  <span>{MESSAGES.hub.resetServerSettingsButton}</span>
+                </button>
+              </div>
+
+              {serverNotice && <div className="server-saved-notice">{serverNotice}</div>}
+            </div>
+          )}
 
           {formError && <div className="error-banner">{formError}</div>}
 
           <button type="submit" className="btn-connect">
-            <span>เชื่อมต่อ</span>
+            <span>{MESSAGES.hub.connectButton}</span>
             <ArrowRight size={17} />
-          </button>
-
-          <button type="button" className="btn-quiet" onClick={handleLaunchDemo}>
-            <Play size={14} />
-            <span>ลองโหมดทดสอบ (Trackpad & คีย์บอร์ด)</span>
           </button>
         </form>
 
         {/* Saved Hosts — Only shown when user has saved devices */}
         {savedHosts.length > 0 && (
           <section className="saved-section">
-            <div className="saved-heading">เครื่องที่เคยเชื่อมต่อ</div>
+            <div className="saved-heading">{MESSAGES.hub.savedHostsTitle}</div>
             <div className="saved-list">
               {savedHosts.map((host) => (
                 <div key={host.id} className="saved-row">
@@ -188,6 +284,9 @@ export const ConnectionHub: React.FC<ConnectionHubProps> = ({
                     className="saved-row-main"
                     role="button"
                     tabIndex={0}
+                    aria-label={MESSAGES.hub.quickConnectLabel(
+                      host.alias || formatRemoteId(host.remoteId)
+                    )}
                     onClick={() => handleQuickConnect(host)}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' || e.key === ' ') handleQuickConnect(host);
@@ -203,7 +302,8 @@ export const ConnectionHub: React.FC<ConnectionHubProps> = ({
                   <button
                     type="button"
                     className="saved-delete"
-                    aria-label="ลบประวัติเครื่องนี้"
+                    aria-label={MESSAGES.hub.deleteHostButton}
+                    title={MESSAGES.hub.deleteHostButton}
                     onClick={() => onDeleteHost(host.remoteId)}
                   >
                     <Trash2 size={15} />
@@ -218,26 +318,41 @@ export const ConnectionHub: React.FC<ConnectionHubProps> = ({
         <section className="download-card">
           <div className="download-head">
             <div>
-              <div className="download-title">ยังไม่ได้ติดตั้งฝั่งคอมพิวเตอร์?</div>
-              <div className="download-steps">
-                1. โหลดไฟล์ .exe → 2. เปิดโปรแกรม → 3. นำ ID &amp; รหัสผ่านมากรอก
+              <div className="download-title">{MESSAGES.hub.hostInstallTitle}</div>
+              <div className="download-steps">{MESSAGES.hub.hostInstallSubtitle}</div>
+              <div className="download-steps-list">
+                {MESSAGES.hub.hostInstallSteps.map((step) => (
+                  <div key={step}>{step}</div>
+                ))}
               </div>
             </div>
           </div>
           <a
             className="btn-download"
-            href="https://github.com/kaolatex/rustdesk-web-touch/releases/latest/download/TouchDesk-Host-Win64.exe"
+            href={HOST_DOWNLOAD_URL}
             target="_blank"
             rel="noopener noreferrer"
           >
             <Download size={15} />
-            <span>ดาวน์โหลดโปรแกรมฝั่งคอม (Windows Host)</span>
+            <span>{MESSAGES.hub.downloadHostButton}</span>
           </a>
         </section>
 
         <footer className="hub-footer">
-          <span>Direct P2P UDP • 60 FPS</span>
-          <span>iPadOS & Mobile Ready</span>
+          <div className="hub-footer-meta">
+            <span>{MESSAGES.hub.footerP2p}</span>
+            <span>{MESSAGES.hub.footerPlatform}</span>
+          </div>
+          <a
+            href={SANDBOX_PATH}
+            className="footer-dev-link"
+            onClick={(e) => {
+              e.preventDefault();
+              onOpenSandbox();
+            }}
+          >
+            {MESSAGES.hub.footerSandboxLink}
+          </a>
         </footer>
       </div>
     </div>

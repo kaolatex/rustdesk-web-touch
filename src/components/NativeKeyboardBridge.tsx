@@ -1,5 +1,6 @@
 import React, { forwardRef, useImperativeHandle, useRef } from 'react';
 import type { KeyInputPacket } from '../types/rustdesk';
+import { MESSAGES } from '../i18n/messages';
 
 export interface NativeKeyboardHandle {
   focus: () => void;
@@ -93,7 +94,7 @@ export const NativeKeyboardBridge = forwardRef<
       autoComplete="off"
       spellCheck={false}
       enterKeyHint="send"
-      aria-label="Remote Native Keyboard Input"
+      aria-label={MESSAGES.keyboard.nativeBridgeAriaLabel}
       onFocus={() => onFocusChange(true)}
       onBlur={() => onFocusChange(false)}
       onCompositionStart={handleCompositionStart}

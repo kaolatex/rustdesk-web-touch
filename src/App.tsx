@@ -1,12 +1,54 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import type { ConnectionParams, SavedHost } from './types/rustdesk';
-import { loadSavedHosts, removeSavedHost, saveHost } from './utils/storage';
+import {
+  DEFAULT_SERVER_CONFIG,
+  clearActiveSession,
+  loadActiveSession,
+  loadSavedHosts,
+  removeSavedHost,
+  saveActiveSession,
+  saveHost,
+} from './utils/storage';
+import {
+  MESSAGES,
+  SANDBOX_PATH,
+  isSandboxLocation,
+} from './i18n/messages';
 import { ConnectionHub } from './components/ConnectionHub';
 import { RemoteSession } from './components/RemoteSession';
 
+function createSandboxParams(): ConnectionParams {
+  return {
+    remoteId: 'SANDBOX-LOCAL',
+    password: '',
+    alias: MESSAGES.sandbox.alias,
+    rememberPassword: false,
+    server: { ...DEFAULT_SERVER_CONFIG },
+    demoMode: true,
+  };
+}
+
 export const App: React.FC = () => {
   const [savedHosts, setSavedHosts] = useState<SavedHost[]>(() => loadSavedHosts());
-  const [activeSession, setActiveSession] = useState<ConnectionParams | null>(null);
+  const [activeSession, setActiveSession] = useState<ConnectionParams | null>(() => {
+    if (isSandboxLocation(window.location)) {
+      return createSandboxParams();
+    }
+    return loadActiveSession();
+  });
+
+  useEffect(() => {
+    const handlePopState = () => {
+      if (isSandboxLocation(window.location)) {
+        setActiveSession(createSandboxParams());
+      } else {
+        setActiveSession(loadActiveSession());
+      }
+    };
+
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
 
   const handleConnect = (params: ConnectionParams) => {
     if (!params.demoMode) {
@@ -18,29 +60,35 @@ export const App: React.FC = () => {
         server: params.server,
       });
       setSavedHosts(updated);
+      saveActiveSession(params);
     }
     setActiveSession(params);
+  };
+
+  const handleOpenSandbox = () => {
+    if (!isSandboxLocation(window.location)) {
+      window.history.pushState({}, '', SANDBOX_PATH);
+    }
+    setActiveSession(createSandboxParams());
   };
 
   const handleDeleteHost = (remoteId: string) => {
     setSavedHosts(removeSavedHost(remoteId));
   };
 
-  const handleSwitchToDemo = () => {
-    if (!activeSession) return;
-    setActiveSession({
-      ...activeSession,
-      demoMode: true,
-      alias: 'Interactive Touch Sandbox',
-    });
+  const handleDisconnect = () => {
+    clearActiveSession();
+    setActiveSession(null);
+    if (isSandboxLocation(window.location)) {
+      window.history.replaceState({}, '', '/');
+    }
   };
 
   if (activeSession) {
     return (
       <RemoteSession
         params={activeSession}
-        onDisconnect={() => setActiveSession(null)}
-        onSwitchToDemo={handleSwitchToDemo}
+        onDisconnect={handleDisconnect}
       />
     );
   }
@@ -50,6 +98,7 @@ export const App: React.FC = () => {
       savedHosts={savedHosts}
       onConnect={handleConnect}
       onDeleteHost={handleDeleteHost}
+      onOpenSandbox={handleOpenSandbox}
     />
   );
 };

@@ -1,7 +1,8 @@
-import type { SavedHost, ServerConfig, MouseMode } from '../types/rustdesk';
+import type { ConnectionParams, SavedHost, ServerConfig, MouseMode } from '../types/rustdesk';
 
 const HOSTS_KEY = 'rustdesk_touch_saved_hosts_v1';
 const PREFS_KEY = 'rustdesk_touch_prefs_v1';
+export const ACTIVE_SESSION_KEY = 'touchdesk_active_session_v12';
 const MAX_HOSTS = 20;
 
 export const DEFAULT_SERVER_CONFIG: ServerConfig = {
@@ -122,4 +123,49 @@ export function savePreferences(prefs: Partial<UserPreferences>): UserPreference
     // Ignore storage errors
   }
   return merged;
+}
+
+export function saveActiveSession(params: ConnectionParams): void {
+  if (params.demoMode) return;
+  try {
+    window.sessionStorage.setItem(
+      ACTIVE_SESSION_KEY,
+      JSON.stringify({
+        ...params,
+        demoMode: false,
+        server: { ...DEFAULT_SERVER_CONFIG, ...params.server },
+      })
+    );
+  } catch {
+    // Ignore sessionStorage restrictions in private browsing
+  }
+}
+
+export function loadActiveSession(): ConnectionParams | null {
+  try {
+    const raw = window.sessionStorage.getItem(ACTIVE_SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<ConnectionParams>;
+    if (!parsed || typeof parsed.remoteId !== 'string' || !parsed.remoteId.trim() || parsed.demoMode) {
+      return null;
+    }
+    return {
+      remoteId: normalizeRemoteId(parsed.remoteId),
+      password: typeof parsed.password === 'string' ? parsed.password : '',
+      alias: typeof parsed.alias === 'string' ? parsed.alias : undefined,
+      rememberPassword: Boolean(parsed.rememberPassword),
+      server: { ...DEFAULT_SERVER_CONFIG, ...(parsed.server ?? {}) },
+      demoMode: false,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function clearActiveSession(): void {
+  try {
+    window.sessionStorage.removeItem(ACTIVE_SESSION_KEY);
+  } catch {
+    // Ignore storage errors
+  }
 }

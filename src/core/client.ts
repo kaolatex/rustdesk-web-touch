@@ -7,6 +7,7 @@ import type {
   RemoteSessionStats,
   ResolutionMode,
 } from '../types/rustdesk';
+import { MESSAGES } from '../i18n/messages';
 import { encodeKeyPacket, encodeMousePacket } from './protocol';
 import { DemoDesktopRenderer } from './demoDesktop';
 
@@ -23,6 +24,8 @@ export interface ClientCallbacks {
   onPhaseChange: (phase: ConnectionPhase, detail?: string) => void;
   onStatsUpdate: (stats: RemoteSessionStats) => void;
   onError: (message: string) => void;
+  onClipboardData?: (text: string) => void;
+  onUnexpectedDisconnect?: () => void;
 }
 
 /**
@@ -56,17 +59,23 @@ export class RustDeskWebClient {
   private demoRenderer: DemoDesktopRenderer | null = null;
   private demoRafId: number | null = null;
   private statsInterval: number | null = null;
+  private connectTimeoutId: number | null = null;
 
   private remoteWidth = 1280;
   private remoteHeight = 720;
+  private displayIndex = 0;
+  private displayCount = 1;
+  private decoderMode: string = MESSAGES.telemetry.decoderWebRtcVideo;
+  private hostVersion: string | undefined = undefined;
   private frameCounter = 0;
   private lastVideoFrames = 0;
   private lastPingAt = 0;
   private latencyMs = 0;
   private hasKernelRtt = false;
-  private routeLabel = 'P2P';
+  private routeLabel: string = MESSAGES.telemetry.routeNatP2p;
   private isDemo = false;
   private closed = false;
+  private disconnectNotified = false;
   private lastMoveSentAt = 0;
 
   constructor(callbacks: ClientCallbacks) {
@@ -86,7 +95,17 @@ export class RustDeskWebClient {
   public connect(params: ConnectionParams) {
     this.disconnect();
     this.closed = false;
+    this.disconnectNotified = false;
     this.isDemo = Boolean(params.demoMode);
+    this.displayIndex = 0;
+    this.displayCount = 1;
+    this.hostVersion = undefined;
+    this.routeLabel = this.isDemo
+      ? MESSAGES.telemetry.routeSandbox
+      : MESSAGES.telemetry.routeNatP2p;
+    this.decoderMode = this.isDemo
+      ? MESSAGES.telemetry.decoderSandbox
+      : MESSAGES.telemetry.decoderWebRtcVideo;
 
     if (this.isDemo) {
       this.startDemoSession();
@@ -99,28 +118,34 @@ export class RustDeskWebClient {
       ? signalBase
       : `${signalBase}/ws/room/${encodeURIComponent(cleanId)}?role=client`;
 
-    this.callbacks.onPhaseChange('resolving', `กำลังค้นหาเครื่อง ${cleanId} ผ่าน P2P Signaling...`);
+    this.callbacks.onPhaseChange('resolving', MESSAGES.session.details.resolvingHost(cleanId));
 
     const ws = new WebSocket(wsUrl);
     this.signalWs = ws;
 
-    const connectTimeout = window.setTimeout(() => {
+    this.connectTimeoutId = window.setTimeout(() => {
+      this.connectTimeoutId = null;
       if (!this.closed && this.pc?.connectionState !== 'connected') {
         this.callbacks.onPhaseChange('error');
-        this.callbacks.onError(
-          `เชื่อมต่อเครื่อง ${cleanId} ไม่สำเร็จภายในเวลาที่กำหนด กรุณาตรวจสอบว่า Host Agent เปิดออนไลน์อยู่`
-        );
+        this.callbacks.onError(MESSAGES.errors.timeout(cleanId));
         this.cleanupWebRTC();
       }
     }, 15000);
 
+    const clearConnectTimer = () => {
+      if (this.connectTimeoutId !== null) {
+        window.clearTimeout(this.connectTimeoutId);
+        this.connectTimeoutId = null;
+      }
+    };
+
     ws.onopen = async () => {
       try {
         await this.startWebRTCOffer(ws, params.password);
-      } catch (err) {
-        window.clearTimeout(connectTimeout);
+      } catch {
+        clearConnectTimer();
         this.callbacks.onPhaseChange('error');
-        this.callbacks.onError(err instanceof Error ? err.message : 'WebRTC initialization failed');
+        this.callbacks.onError(MESSAGES.errors.webrtcInitFailed);
       }
     };
 
@@ -135,20 +160,25 @@ export class RustDeskWebClient {
 
       if (msg.type === 'room_status') {
         if (msg.hostOnline === false) {
-          window.clearTimeout(connectTimeout);
+          clearConnectTimer();
           this.callbacks.onPhaseChange('error');
-          this.callbacks.onError(
-            `เครื่องปลายทาง (${cleanId}) ยังไม่ออนไลน์ กรุณาเปิด Host Agent บนเครื่องเป้าหมายก่อนเชื่อมต่อ`
-          );
+          this.callbacks.onError(MESSAGES.errors.hostOffline(cleanId));
           ws.close();
         }
         return;
       }
 
       if (msg.type === 'error') {
-        window.clearTimeout(connectTimeout);
+        clearConnectTimer();
         this.callbacks.onPhaseChange('error');
-        this.callbacks.onError(String(msg.message || 'ไม่สามารถยืนยันตัวตนได้'));
+        const rawErr = String(msg.message ?? '');
+        if (/password|pass|รหัสผ่าน|auth/i.test(rawErr)) {
+          this.callbacks.onError(MESSAGES.errors.wrongPassword);
+        } else if (/offline|not found|ไม่ออนไลน์|ไม่พบ/i.test(rawErr)) {
+          this.callbacks.onError(MESSAGES.errors.hostOffline(cleanId));
+        } else {
+          this.callbacks.onError(MESSAGES.errors.genericAuthFailed);
+        }
         this.cleanupWebRTC();
         return;
       }
@@ -162,7 +192,21 @@ export class RustDeskWebClient {
             this.canvas.height = msg.height;
           }
         }
+        if (typeof msg.displayCount === 'number' && msg.displayCount > 0) {
+          this.displayCount = msg.displayCount;
+        }
+        if (typeof msg.displayIndex === 'number' && msg.displayIndex >= 0) {
+          this.displayIndex = msg.displayIndex;
+        }
+        if (typeof msg.hostVersion === 'string') {
+          this.hostVersion = msg.hostVersion;
+        } else if (typeof msg.version === 'string') {
+          this.hostVersion = msg.version;
+        }
         this.activeWebCodecs = Boolean(msg.webcodecs);
+        this.decoderMode = this.activeWebCodecs
+          ? MESSAGES.telemetry.decoderWebCodecsHw
+          : MESSAGES.telemetry.decoderWebRtcVideo;
         if (this.activeWebCodecs) {
           if (this.canvas) this.canvas.style.display = 'block';
           if (this.video) this.video.style.display = 'none';
@@ -170,7 +214,8 @@ export class RustDeskWebClient {
           if (this.canvas) this.canvas.style.display = 'none';
           if (this.video) this.video.style.display = 'block';
         }
-        this.callbacks.onPhaseChange('authenticating', 'กำลังจับคู่เส้นทาง P2P UDP...');
+        this.callbacks.onPhaseChange('authenticating', MESSAGES.session.details.negotiatingP2p);
+        this.emitStats(0);
         // Prioritize IPv4 private LAN host candidates (192.168.x.x / 10.x.x.x) over IPv6/srflx
         // so Safari/Chrome on the same Wi-Fi picks 2-4ms L2 IPv4 LAN instead of slow IPv6/NAT routing.
         const prioritizedSdp = msg.sdp
@@ -192,7 +237,7 @@ export class RustDeskWebClient {
           .join('\r\n');
 
         await this.pc.setRemoteDescription({ type: 'answer', sdp: prioritizedSdp });
-        window.clearTimeout(connectTimeout);
+        clearConnectTimer();
         return;
       }
 
@@ -206,10 +251,10 @@ export class RustDeskWebClient {
     };
 
     ws.onerror = () => {
-      window.clearTimeout(connectTimeout);
+      clearConnectTimer();
       if (this.closed) return;
       this.callbacks.onPhaseChange('error');
-      this.callbacks.onError('ไม่สามารถติดต่อ Signaling Server ได้ กรุณาตรวจสอบอินเทอร์เน็ต');
+      this.callbacks.onError(MESSAGES.errors.signalingUnreachable);
     };
   }
 
@@ -242,7 +287,9 @@ export class RustDeskWebClient {
     }
 
     dc.onopen = () => {
+      this.disconnectNotified = false;
       this.callbacks.onPhaseChange('connected');
+      this.emitStats(0);
       this.startStatsLoop();
       // Close signaling socket once P2P DataChannel is live
       if (this.signalWs && this.signalWs.readyState === WebSocket.OPEN) {
@@ -263,6 +310,25 @@ export class RustDeskWebClient {
         ) {
           this.remoteWidth = msg.width;
           this.remoteHeight = msg.height;
+          this.emitStats(this.frameCounter);
+        } else if (msg.type === 'display_changed') {
+          if (typeof msg.index === 'number' && msg.index >= 0) {
+            this.displayIndex = msg.index;
+          } else if (typeof msg.displayIndex === 'number' && msg.displayIndex >= 0) {
+            this.displayIndex = msg.displayIndex;
+          }
+          if (typeof msg.count === 'number' && msg.count > 0) {
+            this.displayCount = msg.count;
+          } else if (typeof msg.displayCount === 'number' && msg.displayCount > 0) {
+            this.displayCount = msg.displayCount;
+          }
+          if (typeof msg.width === 'number' && typeof msg.height === 'number') {
+            this.remoteWidth = msg.width;
+            this.remoteHeight = msg.height;
+          }
+          this.emitStats(this.frameCounter);
+        } else if (msg.type === 'clipboard_data') {
+          this.callbacks.onClipboardData?.(String(msg.text ?? ''));
         }
       } catch {
         // Ignore malformed control packets
@@ -308,11 +374,18 @@ export class RustDeskWebClient {
     pc.onconnectionstatechange = () => {
       if (this.closed) return;
       if (pc.connectionState === 'connected') {
+        this.disconnectNotified = false;
         this.callbacks.onPhaseChange('connected');
         this.startStatsLoop();
       } else if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
-        this.callbacks.onPhaseChange('error');
-        this.callbacks.onError('การเชื่อมต่อ P2P ขาดหาย กรุณาเชื่อมต่อใหม่อีกครั้ง');
+        if (this.disconnectNotified) return;
+        this.disconnectNotified = true;
+        if (this.callbacks.onUnexpectedDisconnect) {
+          this.callbacks.onUnexpectedDisconnect();
+        } else {
+          this.callbacks.onPhaseChange('error');
+          this.callbacks.onError(MESSAGES.errors.p2pDisconnected);
+        }
       }
     };
 
@@ -339,7 +412,7 @@ export class RustDeskWebClient {
       };
     });
 
-    this.callbacks.onPhaseChange('authenticating', 'กำลังตรวจสอบรหัสผ่านกับเครื่องปลายทาง...');
+    this.callbacks.onPhaseChange('authenticating', MESSAGES.session.details.authenticatingPassword);
     ws.send(
       JSON.stringify({
         type: 'auth_offer',
@@ -458,10 +531,19 @@ export class RustDeskWebClient {
             }
           },
         });
-        this.videoDecoder.configure({
-          codec,
-          optimizeForLatency: true,
-        });
+        try {
+          this.videoDecoder.configure({
+            codec,
+            optimizeForLatency: true,
+            hardwareAcceleration: 'prefer-hardware',
+          });
+        } catch {
+          this.videoDecoder.configure({
+            codec,
+            optimizeForLatency: true,
+          });
+        }
+        this.decoderMode = MESSAGES.telemetry.decoderWebCodecsHw;
         this.configuredCodec = codec;
         this.configuredW = w;
         this.configuredH = h;
@@ -491,17 +573,22 @@ export class RustDeskWebClient {
   }
 
   private startDemoSession() {
-    this.callbacks.onPhaseChange('resolving', 'กำลังเปิดโหมดทดสอบ...');
+    this.callbacks.onPhaseChange('resolving', MESSAGES.session.details.launchingSandbox);
     window.setTimeout(() => {
       if (this.closed) return;
       this.demoRenderer = new DemoDesktopRenderer();
       this.remoteWidth = this.demoRenderer.width;
       this.remoteHeight = this.demoRenderer.height;
+      this.displayIndex = 0;
+      this.displayCount = 1;
+      this.decoderMode = MESSAGES.telemetry.decoderSandbox;
+      this.routeLabel = MESSAGES.telemetry.routeSandbox;
       if (this.canvas) {
         this.canvas.width = this.remoteWidth;
         this.canvas.height = this.remoteHeight;
       }
       this.callbacks.onPhaseChange('connected');
+      this.emitStats(60);
       this.startStatsLoop();
 
       const loop = () => {
@@ -514,6 +601,22 @@ export class RustDeskWebClient {
       };
       this.demoRafId = window.requestAnimationFrame(loop);
     }, 250);
+  }
+
+  private emitStats(fps: number) {
+    this.callbacks.onStatsUpdate({
+      remoteWidth: this.remoteWidth,
+      remoteHeight: this.remoteHeight,
+      fps,
+      latencyMs: this.latencyMs,
+      codec: this.isDemo ? MESSAGES.telemetry.decoderSandbox : MESSAGES.brand.protocolBadge,
+      serverLabel: this.isDemo ? MESSAGES.telemetry.routeSandbox : this.routeLabel,
+      isDemo: this.isDemo,
+      displayIndex: this.displayIndex,
+      displayCount: this.displayCount,
+      decoderMode: this.decoderMode,
+      hostVersion: this.hostVersion,
+    });
   }
 
   private startStatsLoop() {
@@ -583,15 +686,15 @@ export class RustDeskWebClient {
               ? candidates.get(activePair.remoteCandidateId)
               : undefined;
             if (rc?.address) {
-              if (rc.candidateType === 'relay') this.routeLabel = 'Relay';
-              else if (rc.address.includes(':')) this.routeLabel = 'IPv6 P2P';
+              if (rc.candidateType === 'relay') this.routeLabel = MESSAGES.telemetry.routeRelay;
+              else if (rc.address.includes(':')) this.routeLabel = MESSAGES.telemetry.routeIpv6P2p;
               else if (
                 rc.address.startsWith('192.168.') ||
                 rc.address.startsWith('10.') ||
                 rc.address.startsWith('172.')
               )
-                this.routeLabel = 'LAN P2P';
-              else this.routeLabel = 'NAT P2P';
+                this.routeLabel = MESSAGES.telemetry.routeLanP2p;
+              else this.routeLabel = MESSAGES.telemetry.routeNatP2p;
             }
           }
         });
@@ -604,15 +707,7 @@ export class RustDeskWebClient {
         this.latencyMs = 0;
       }
 
-      this.callbacks.onStatsUpdate({
-        remoteWidth: this.remoteWidth,
-        remoteHeight: this.remoteHeight,
-        fps,
-        latencyMs: this.latencyMs,
-        codec: this.isDemo ? 'Sandbox Canvas' : 'WebRTC P2P',
-        serverLabel: this.isDemo ? 'Touch Sandbox' : this.routeLabel,
-        isDemo: this.isDemo,
-      });
+      this.emitStats(fps);
     }, 1000);
   }
 
@@ -649,6 +744,44 @@ export class RustDeskWebClient {
     }
   }
 
+  public isConnected(): boolean {
+    if (this.isDemo) return !this.closed;
+    return !this.closed && (this.pc?.connectionState === 'connected' || this.dc?.readyState === 'open');
+  }
+
+  public requestKeyframe(): void {
+    if (this.dc && this.dc.readyState === 'open') {
+      this.dc.send(JSON.stringify({ type: 'request_keyframe' }));
+    }
+  }
+
+  public switchDisplay(index?: number): void {
+    if (this.isDemo) return;
+    if (this.dc && this.dc.readyState === 'open') {
+      this.dc.send(JSON.stringify({ type: 'switch_display', index: index ?? 0 }));
+    }
+  }
+
+  public sendClipboardToHost(text: string): void {
+    if (this.isDemo && this.demoRenderer) {
+      this.demoRenderer.setClipboard(text);
+      return;
+    }
+    if (this.dc && this.dc.readyState === 'open') {
+      this.dc.send(JSON.stringify({ type: 'clipboard_set', text }));
+    }
+  }
+
+  public requestHostClipboard(): void {
+    if (this.isDemo && this.demoRenderer) {
+      this.callbacks.onClipboardData?.(this.demoRenderer.getClipboard());
+      return;
+    }
+    if (this.dc && this.dc.readyState === 'open') {
+      this.dc.send(JSON.stringify({ type: 'clipboard_get' }));
+    }
+  }
+
   public setResolution(mode: ResolutionMode) {
     if (this.dc && this.dc.readyState === 'open') {
       this.dc.send(JSON.stringify({ type: 'set_resolution', mode }));
@@ -660,6 +793,10 @@ export class RustDeskWebClient {
   }
 
   private cleanupWebRTC() {
+    if (this.connectTimeoutId !== null) {
+      window.clearTimeout(this.connectTimeoutId);
+      this.connectTimeoutId = null;
+    }
     this.hasKernelRtt = false;
     this.activeWebCodecs = false;
     this.configuredCodec = '';

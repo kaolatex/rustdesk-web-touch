@@ -1,4 +1,5 @@
 import type { KeyInputPacket, MouseInputPacket } from '../types/rustdesk';
+import { MESSAGES } from '../i18n/messages';
 
 interface DemoWindow {
   id: string;
@@ -38,26 +39,24 @@ export class DemoDesktopRenderer {
   private desktopMinimized = false;
   private securityOverlay = false;
 
-  private editorLines: string[] = [
-    'RustDesk Touch — Interactive Remote Sandbox',
-    '--------------------------------------------------',
-    'ทดสอบการใช้งานบน iPad / Tablet / Mobile ได้ทันที:',
-    '• ลาก 1 นิ้วบนหน้าจอ: เลื่อนเคอร์เซอร์แบบ Trackpad',
-    '• แตะ 1 นิ้ว: คลิกซ้าย  |  แตะ 2 นิ้ว: คลิกขวา',
-    '• ลาก 2 นิ้วขึ้น-ลง: Scroll หน้าต่างนี้',
-    '• แตะ 2 ครั้งแล้วลาก: คลิกค้างลากคลุมดำ / ลากหน้าต่าง',
-    '• เปิดคีย์บอร์ด iPadOS เพื่อพิมพ์ภาษาไทย / อังกฤษ',
-    '',
-    'เริ่มพิมพ์ข้อความที่นี่: ',
-  ];
+  private editorLines: string[] = [...MESSAGES.sandbox.instructions];
   private undoStack: string[][] = [];
   private clipboard = '';
-  private eventLog: string[] = ['Session ready (1920×1080 @ 60fps)'];
+  private eventLog: string[] = [MESSAGES.sandbox.sessionReadyLog];
 
   private windows: DemoWindow[] = [
-    { id: 'notes', title: 'Notepad — Remote Document.txt', x: 260, y: 120, w: 920, h: 680 },
-    { id: 'inspector', title: 'Input Event Monitor', x: 1230, y: 120, w: 460, h: 520 },
+    { id: 'notes', title: MESSAGES.sandbox.documentTitle, x: 260, y: 120, w: 920, h: 680 },
+    { id: 'inspector', title: MESSAGES.sandbox.inspectorTitle, x: 1230, y: 120, w: 460, h: 520 },
   ];
+
+  public setClipboard(text: string) {
+    this.clipboard = text;
+    this.logEvent(`Clipboard updated (${text.length} chars)`);
+  }
+
+  public getClipboard(): string {
+    return this.clipboard || (this.editorLines[this.editorLines.length - 1] ?? '');
+  }
 
   private logEvent(msg: string) {
     const time = new Date().toLocaleTimeString('en-GB', { hour12: false });
@@ -351,7 +350,7 @@ export class DemoDesktopRenderer {
     ctx.fillStyle = '#18181b';
     ctx.font = '600 16px system-ui, sans-serif';
     ctx.textAlign = 'right';
-    ctx.fillText(`SANDBOX HOST  •  ${nowStr}`, W - 24, H - 22);
+    ctx.fillText(`${MESSAGES.sandbox.taskbarLabel}  •  ${nowStr}`, W - 24, H - 22);
     ctx.textAlign = 'left';
 
     // Ctrl+Alt+Del security overlay
@@ -361,10 +360,10 @@ export class DemoDesktopRenderer {
       ctx.fillStyle = '#ffffff';
       ctx.textAlign = 'center';
       ctx.font = '600 36px system-ui, sans-serif';
-      ctx.fillText('Windows Security (Ctrl + Alt + Del)', W / 2, H / 2 - 40);
+      ctx.fillText(MESSAGES.sandbox.securityTitle, W / 2, H / 2 - 40);
       ctx.font = '400 20px system-ui, sans-serif';
       ctx.fillStyle = '#a1a1aa';
-      ctx.fillText('Click anywhere or press Esc to return to desktop', W / 2, H / 2 + 16);
+      ctx.fillText(MESSAGES.sandbox.securitySubtitle, W / 2, H / 2 + 16);
       ctx.textAlign = 'left';
     }
   }

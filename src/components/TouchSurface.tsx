@@ -7,6 +7,7 @@ import React, {
   useState,
 } from 'react';
 import type { FitMode, MouseInputPacket, MouseMode } from '../types/rustdesk';
+import { MESSAGES } from '../i18n/messages';
 
 export interface TouchSurfaceHandle {
   clickAtCursor: (button: 'left' | 'right') => void;
@@ -21,6 +22,8 @@ interface TouchSurfaceProps {
   remoteWidth: number;
   remoteHeight: number;
   sensitivity?: number;
+  panOffsetY?: number;
+  onCursorMove?: (normX: number, normY: number) => void;
   onMousePacket: (packet: MouseInputPacket) => void;
   onGestureToast?: (label: string) => void;
 }
@@ -49,6 +52,8 @@ export const TouchSurface = forwardRef<TouchSurfaceHandle, TouchSurfaceProps>(
       remoteWidth,
       remoteHeight,
       sensitivity = 1.45,
+      panOffsetY = 0,
+      onCursorMove,
       onMousePacket,
       onGestureToast,
     },
@@ -57,6 +62,7 @@ export const TouchSurface = forwardRef<TouchSurfaceHandle, TouchSurfaceProps>(
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
     const videoRef = useRef<HTMLVideoElement | null>(null);
     const stageRef = useRef<HTMLDivElement | null>(null);
+    const panLayerRef = useRef<HTMLDivElement | null>(null);
 
     const getMediaRect = useCallback(() => {
       const c = canvasRef.current;
@@ -94,20 +100,37 @@ export const TouchSurface = forwardRef<TouchSurfaceHandle, TouchSurfaceProps>(
       [remoteWidth, remoteHeight]
     );
 
+    const notifyCursorNorm = useCallback(
+      (x: number, y: number) => {
+        if (remoteWidth > 0 && remoteHeight > 0) {
+          onCursorMove?.(x / remoteWidth, y / remoteHeight);
+        }
+      },
+      [remoteWidth, remoteHeight, onCursorMove]
+    );
+
     const syncScreenCursorFromRemote = useCallback(() => {
       const rect = getMediaRect();
+      const layerRect = panLayerRef.current?.getBoundingClientRect();
       if (!rect || rect.width === 0 || rect.height === 0) return;
 
-      const sx = rect.left + (cursorRef.current.x / remoteWidth) * rect.width;
-      const sy = rect.top + (cursorRef.current.y / remoteHeight) * rect.height;
+      const baseLeft = layerRect ? rect.left - layerRect.left : rect.left;
+      const baseTop = layerRect ? rect.top - layerRect.top : rect.top;
+      const sx = baseLeft + (cursorRef.current.x / remoteWidth) * rect.width;
+      const sy = baseTop + (cursorRef.current.y / remoteHeight) * rect.height;
       setScreenCursor({ x: sx, y: sy });
     }, [getMediaRect, remoteWidth, remoteHeight]);
 
     useEffect(() => {
       syncScreenCursorFromRemote();
       window.addEventListener('resize', syncScreenCursorFromRemote);
-      return () => window.removeEventListener('resize', syncScreenCursorFromRemote);
-    }, [syncScreenCursorFromRemote, fitMode]);
+      const vv = window.visualViewport;
+      vv?.addEventListener('resize', syncScreenCursorFromRemote);
+      return () => {
+        window.removeEventListener('resize', syncScreenCursorFromRemote);
+        vv?.removeEventListener('resize', syncScreenCursorFromRemote);
+      };
+    }, [syncScreenCursorFromRemote, fitMode, panOffsetY]);
 
     const clientToRemote = useCallback(
       (clientX: number, clientY: number) => {
@@ -136,9 +159,19 @@ export const TouchSurface = forwardRef<TouchSurfaceHandle, TouchSurfaceProps>(
         );
         cursorRef.current = next;
         syncScreenCursorFromRemote();
+        notifyCursorNorm(next.x, next.y);
         onMousePacket({ type: 'move', x: next.x, y: next.y });
       },
-      [getMediaRect, remoteWidth, remoteHeight, sensitivity, clampRemote, syncScreenCursorFromRemote, onMousePacket]
+      [
+        getMediaRect,
+        remoteWidth,
+        remoteHeight,
+        sensitivity,
+        clampRemote,
+        syncScreenCursorFromRemote,
+        notifyCursorNorm,
+        onMousePacket,
+      ]
     );
 
     const emitClick = useCallback(
@@ -158,7 +191,11 @@ export const TouchSurface = forwardRef<TouchSurfaceHandle, TouchSurfaceProps>(
       () => ({
         clickAtCursor: (button: 'left' | 'right') => {
           emitClick(button);
-          onGestureToast?.(button === 'left' ? 'Left Click' : 'Right Click');
+          onGestureToast?.(
+            button === 'left'
+              ? MESSAGES.gestures.toasts.leftClick
+              : MESSAGES.gestures.toasts.rightClick
+          );
         },
         getCanvas: () => canvasRef.current,
         getVideo: () => videoRef.current,
@@ -204,6 +241,7 @@ export const TouchSurface = forwardRef<TouchSurfaceHandle, TouchSurfaceProps>(
           const remotePos = clientToRemote(t.clientX, t.clientY);
           cursorRef.current = remotePos;
           syncScreenCursorFromRemote();
+          notifyCursorNorm(remotePos.x, remotePos.y);
           g.mode = 'single';
           onMousePacket({ type: 'move', x: remotePos.x, y: remotePos.y });
           onMousePacket({ type: 'down', button: 'left', x: remotePos.x, y: remotePos.y });
@@ -225,7 +263,7 @@ export const TouchSurface = forwardRef<TouchSurfaceHandle, TouchSurfaceProps>(
             x: cursorRef.current.x,
             y: cursorRef.current.y,
           });
-          onGestureToast?.('Drag & Select Active');
+          onGestureToast?.(MESSAGES.gestures.toasts.dragLockActive);
         } else {
           g.mode = 'single';
         }
@@ -265,6 +303,7 @@ export const TouchSurface = forwardRef<TouchSurfaceHandle, TouchSurfaceProps>(
           const remotePos = clientToRemote(t.clientX, t.clientY);
           cursorRef.current = remotePos;
           syncScreenCursorFromRemote();
+          notifyCursorNorm(remotePos.x, remotePos.y);
           onMousePacket({ type: 'move', x: remotePos.x, y: remotePos.y });
           return;
         }
@@ -285,7 +324,7 @@ export const TouchSurface = forwardRef<TouchSurfaceHandle, TouchSurfaceProps>(
       if (g.mode === 'two-finger' && e.touches.length === 0) {
         if (duration < 300 && g.twoFingerMoved < 18) {
           emitClick('right');
-          onGestureToast?.('Right Click');
+          onGestureToast?.(MESSAGES.gestures.toasts.rightClick);
         }
         g.mode = 'none';
         return;
@@ -335,6 +374,7 @@ export const TouchSurface = forwardRef<TouchSurfaceHandle, TouchSurfaceProps>(
       const remotePos = clientToRemote(e.clientX, e.clientY);
       cursorRef.current = remotePos;
       syncScreenCursorFromRemote();
+      notifyCursorNorm(remotePos.x, remotePos.y);
       onMousePacket({ type: 'move', x: remotePos.x, y: remotePos.y });
     };
 
@@ -344,6 +384,7 @@ export const TouchSurface = forwardRef<TouchSurfaceHandle, TouchSurfaceProps>(
       const remotePos = clientToRemote(e.clientX, e.clientY);
       cursorRef.current = remotePos;
       syncScreenCursorFromRemote();
+      notifyCursorNorm(remotePos.x, remotePos.y);
       const button = e.button === 2 ? 'right' : e.button === 1 ? 'middle' : 'left';
       onMousePacket({ type: 'down', button, x: remotePos.x, y: remotePos.y });
     };
@@ -380,43 +421,51 @@ export const TouchSurface = forwardRef<TouchSurfaceHandle, TouchSurfaceProps>(
         onWheel={handleWheel}
         onContextMenu={(e) => e.preventDefault()}
       >
-        {/* Always keep both canvas (for 0ms WebCodecs & Sandbox) and video (fallback) mounted */}
-        <canvas
-          ref={canvasRef}
-          className={`remote-canvas fit-${fitMode}`}
-          style={{ display: isDemo ? 'block' : 'none' }}
-          width={remoteWidth}
-          height={remoteHeight}
-        />
-        <video
-          ref={videoRef}
-          className={`remote-canvas fit-${fitMode}`}
-          style={{ display: isDemo ? 'none' : 'block' }}
-          autoPlay
-          playsInline
-          muted
-        />
+        <div
+          ref={panLayerRef}
+          className="canvas-pan-layer"
+          style={{
+            transform: panOffsetY > 0 ? `translate3d(0, -${panOffsetY}px, 0)` : undefined,
+          }}
+        >
+          {/* Always keep both canvas (for 0ms WebCodecs & Sandbox) and video (fallback) mounted */}
+          <canvas
+            ref={canvasRef}
+            className={`remote-canvas fit-${fitMode}`}
+            style={{ display: isDemo ? 'block' : 'none' }}
+            width={remoteWidth}
+            height={remoteHeight}
+          />
+          <video
+            ref={videoRef}
+            className={`remote-canvas fit-${fitMode}`}
+            style={{ display: isDemo ? 'none' : 'block' }}
+            autoPlay
+            playsInline
+            muted
+          />
 
-        {/* Always-visible Virtual Cursor in Trackpad Mode */}
-        {mouseMode === 'trackpad' && (
-          <div
-            className={`virtual-cursor ${isDragLock ? 'dragging' : ''}`}
-            style={{
-              transform: `translate3d(${screenCursor.x}px, ${screenCursor.y}px, 0)`,
-            }}
-            aria-hidden="true"
-          >
-            <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
-              <path
-                d="M4.5 2.5L19.5 11.5L12.5 13.5L9.5 20.5L4.5 2.5Z"
-                fill={isDragLock ? '#111111' : '#ffffff'}
-                stroke={isDragLock ? '#ffffff' : '#111111'}
-                strokeWidth="1.8"
-                strokeLinejoin="round"
-              />
-            </svg>
-          </div>
-        )}
+          {/* Always-visible Virtual Cursor in Trackpad Mode (pixel-locked inside pan layer) */}
+          {mouseMode === 'trackpad' && (
+            <div
+              className={`virtual-cursor ${isDragLock ? 'dragging' : ''}`}
+              style={{
+                transform: `translate3d(${screenCursor.x}px, ${screenCursor.y}px, 0)`,
+              }}
+              aria-hidden="true"
+            >
+              <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
+                <path
+                  d="M4.5 2.5L19.5 11.5L12.5 13.5L9.5 20.5L4.5 2.5Z"
+                  fill={isDragLock ? '#111111' : '#ffffff'}
+                  stroke={isDragLock ? '#ffffff' : '#111111'}
+                  strokeWidth="1.8"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            </div>
+          )}
+        </div>
       </div>
     );
   }

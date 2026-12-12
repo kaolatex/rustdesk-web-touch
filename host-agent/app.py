@@ -49,13 +49,16 @@ try:
 except Exception:
     _dxcam = None
 
+from clipboard_win32 import get_clipboard_text, set_clipboard_text, set_prevent_sleep
+from messages import APP_VERSION, MESSAGES
+from updater import check_for_update, download_and_apply_update
 from win_service import (
+    INSTALLED_EXE,
     PROGRAM_DATA_DIR,
     install_service,
     is_service_running,
     run_as_windows_service,
     switch_to_input_desktop,
-    uninstall_service,
 )
 
 DEFAULT_SIGNAL_URL = "wss://rustdesk-touch-signal.kaov8v5.workers.dev"
@@ -250,7 +253,13 @@ MOUSEEVENTF_RIGHTUP = 0x0010
 MOUSEEVENTF_MIDDLEDOWN = 0x0020
 MOUSEEVENTF_MIDDLEUP = 0x0040
 MOUSEEVENTF_WHEEL = 0x0800
+MOUSEEVENTF_VIRTUALDESK = 0x4000
 MOUSEEVENTF_ABSOLUTE = 0x8000
+
+SM_XVIRTUALSCREEN = 76
+SM_YVIRTUALSCREEN = 77
+SM_CXVIRTUALSCREEN = 78
+SM_CYVIRTUALSCREEN = 79
 
 KEYEVENTF_EXTENDEDKEY = 0x0001
 KEYEVENTF_KEYUP = 0x0002
@@ -351,14 +360,38 @@ def send_inputs(inputs):
     user32.SendInput(len(inputs), arr, ctypes.sizeof(INPUT))
 
 
-def mouse_move(x: int, y: int, coord_w: int, coord_h: int):
-    nx = int(max(0, min(coord_w - 1, x)) * 65535 / max(1, coord_w - 1))
-    ny = int(max(0, min(coord_h - 1, y)) * 65535 / max(1, coord_h - 1))
+def mouse_move(x: int, y: int, coord_w: int, coord_h: int, mon: Optional[dict] = None):
+    clamped_x = max(0, min(coord_w - 1, x))
+    clamped_y = max(0, min(coord_h - 1, y))
+    flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE
+
+    if mon is not None:
+        vx = user32.GetSystemMetrics(SM_XVIRTUALSCREEN)
+        vy = user32.GetSystemMetrics(SM_YVIRTUALSCREEN)
+        vw = user32.GetSystemMetrics(SM_CXVIRTUALSCREEN)
+        vh = user32.GetSystemMetrics(SM_CYVIRTUALSCREEN)
+        if vw > 1 and vh > 1:
+            mon_left = int(mon.get("left", 0))
+            mon_top = int(mon.get("top", 0))
+            mon_w = max(1, int(mon.get("width", coord_w)))
+            mon_h = max(1, int(mon.get("height", coord_h)))
+            px = mon_left + (clamped_x * max(1, mon_w - 1)) / max(1, coord_w - 1)
+            py = mon_top + (clamped_y * max(1, mon_h - 1)) / max(1, coord_h - 1)
+            nx = int(max(0, min(65535, ((px - vx) * 65535) / max(1, vw - 1))))
+            ny = int(max(0, min(65535, ((py - vy) * 65535) / max(1, vh - 1))))
+            flags |= MOUSEEVENTF_VIRTUALDESK
+        else:
+            nx = int(clamped_x * 65535 / max(1, coord_w - 1))
+            ny = int(clamped_y * 65535 / max(1, coord_h - 1))
+    else:
+        nx = int(clamped_x * 65535 / max(1, coord_w - 1))
+        ny = int(clamped_y * 65535 / max(1, coord_h - 1))
+
     inp = INPUT(
         type=INPUT_MOUSE,
         union=_INPUT_UNION(
             mi=MOUSEINPUT(
-                dx=nx, dy=ny, mouseData=0, dwFlags=MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, time=0, dwExtraInfo=0
+                dx=nx, dy=ny, mouseData=0, dwFlags=flags, time=0, dwExtraInfo=0
             )
         ),
     )
@@ -438,7 +471,7 @@ def resolve_vk(key_name: str):
     return None, False
 
 
-def handle_input_payload(data: dict, coord_w: int, coord_h: int):
+def handle_input_payload(data: dict, coord_w: int, coord_h: int, mon: Optional[dict] = None):
     mtype = data.get("type")
     if mtype == "mouse_event":
         mask = int(data.get("mask", 0))
@@ -448,12 +481,12 @@ def handle_input_payload(data: dict, coord_w: int, coord_h: int):
         y = int(data.get("y", 0))
         btn = "right" if btn_bits == 2 else "middle" if btn_bits == 4 else "left"
         if m_code == 0:
-            mouse_move(x, y, coord_w, coord_h)
+            mouse_move(x, y, coord_w, coord_h, mon)
         elif m_code == 1:
-            mouse_move(x, y, coord_w, coord_h)
+            mouse_move(x, y, coord_w, coord_h, mon)
             mouse_button(btn, True)
         elif m_code == 2:
-            mouse_move(x, y, coord_w, coord_h)
+            mouse_move(x, y, coord_w, coord_h, mon)
             mouse_button(btn, False)
         elif m_code == 3:
             mouse_wheel(int(data.get("delta_y", 0)))
@@ -488,7 +521,9 @@ class DesktopVideoTrack(VideoStreamTrack):
         self.idle_fps = 2.0
         self.res_mode = res_mode
         self.sct = mss.MSS()
-        self.mon = self.sct.monitors[1]
+        self.display_count = max(1, len(self.sct.monitors) - 1)
+        self.display_index = 1
+        self.mon = self.sct.monitors[self.display_index] if len(self.sct.monitors) > 1 else self.sct.monitors[0]
         self.src_w = self.mon["width"]
         self.src_h = self.mon["height"]
 
@@ -496,7 +531,7 @@ class DesktopVideoTrack(VideoStreamTrack):
         self.dx_cam = None
         if _dxcam is not None:
             try:
-                self.dx_cam = _dxcam.create(output_color="BGRA")
+                self.dx_cam = _dxcam.create(output_idx=self.display_index - 1, output_color="BGRA")
             except Exception:
                 self.dx_cam = None
 
@@ -540,13 +575,67 @@ class DesktopVideoTrack(VideoStreamTrack):
             self._last_activity = time.perf_counter()
             return self.out_w, self.out_h
 
+    def set_display(self, index: int) -> tuple[int, int, int, int]:
+        """Switch active capture monitor live without renegotiating WebRTC."""
+        with self._lock:
+            self.display_count = max(1, len(self.sct.monitors) - 1)
+            if index <= 0:
+                target_idx = (self.display_index % self.display_count) + 1
+            else:
+                target_idx = max(1, min(self.display_count, index))
+
+            self.display_index = target_idx
+            self.mon = (
+                self.sct.monitors[self.display_index]
+                if len(self.sct.monitors) > self.display_index
+                else self.sct.monitors[0]
+            )
+            self.src_w = self.mon["width"]
+            self.src_h = self.mon["height"]
+
+            if self.dx_cam is not None:
+                try:
+                    self.dx_cam.release()
+                except Exception:
+                    pass
+                self.dx_cam = None
+
+            if _dxcam is not None:
+                try:
+                    self.dx_cam = _dxcam.create(output_idx=self.display_index - 1, output_color="BGRA")
+                except Exception:
+                    self.dx_cam = None
+
+            self._apply_dimensions(self.max_width)
+            self._prev_sample = None
+            self._last_frame = None
+            self._slow_streak = 0
+            self._fast_streak = 0
+            self._last_activity = time.perf_counter()
+            return self.display_index, self.display_count, self.out_w, self.out_h
+
     def mark_active(self):
         self._last_activity = time.perf_counter()
+
+    def _refresh_monitors_locked(self):
+        self.display_count = max(1, len(self.sct.monitors) - 1)
+        self.display_index = max(1, min(self.display_count, self.display_index))
+        self.mon = (
+            self.sct.monitors[self.display_index]
+            if len(self.sct.monitors) > self.display_index
+            else self.sct.monitors[0]
+        )
+        self.src_w = self.mon["width"]
+        self.src_h = self.mon["height"]
+        self._apply_dimensions(self.max_width)
 
     def _grab_and_convert(self, skip_unchanged: bool = False) -> tuple[Optional[av.VideoFrame], float]:
         t0 = time.perf_counter()
         with self._lock:
             out_w, out_h = self.out_w, self.out_h
+            src_w, src_h = self.src_w, self.src_h
+            mon = self.mon
+            dx_cam = self.dx_cam
 
         arr = None
         _, desk_name = switch_to_input_desktop()
@@ -559,26 +648,31 @@ class DesktopVideoTrack(VideoStreamTrack):
             except Exception:
                 pass
             self.sct = mss.MSS()
-            self.mon = self.sct.monitors[1]
+            with self._lock:
+                self._refresh_monitors_locked()
+                out_w, out_h = self.out_w, self.out_h
+                src_w, src_h = self.src_w, self.src_h
+                mon = self.mon
 
         # 1) Ultra-fast DXGI Desktop Duplication on Default desktop (~3-4ms)
         # On Winlogon / UAC Secure Desktop, use GDI mss on the switched input desktop.
-        if desk_name == "Default" and self.dx_cam is not None:
+        if desk_name == "Default" and dx_cam is not None:
             try:
-                dx_arr = self.dx_cam.grab()
+                dx_arr = dx_cam.grab()
                 if dx_arr is None and self._last_frame is not None and self._last_frame.width == out_w:
                     if skip_unchanged:
                         return None, (time.perf_counter() - t0) * 1000.0
                     return self._last_frame, (time.perf_counter() - t0) * 1000.0
                 if dx_arr is not None:
                     arr = dx_arr
+                    src_h, src_w = arr.shape[0], arr.shape[1]
             except Exception:
                 arr = None
 
-        # 2) GDI mss fallback (auto-switches thread into Winlogon / UAC Secure Desktop when locked!)
+        # 2) GDI mss fallback (auto-switches thread into Winlogon / UAC Secure Desktop when locked)
         if arr is None:
             try:
-                raw = self.sct.grab(self.mon)
+                raw = self.sct.grab(mon)
             except Exception:
                 switch_to_input_desktop()
                 try:
@@ -586,8 +680,12 @@ class DesktopVideoTrack(VideoStreamTrack):
                 except Exception:
                     pass
                 self.sct = mss.MSS()
-                self.mon = self.sct.monitors[1]
-                raw = self.sct.grab(self.mon)
+                with self._lock:
+                    self._refresh_monitors_locked()
+                    out_w, out_h = self.out_w, self.out_h
+                    src_w, src_h = self.src_w, self.src_h
+                    mon = self.mon
+                raw = self.sct.grab(mon)
             bgra = raw.bgra
             sample = bgra[::4096]
             if (
@@ -600,13 +698,13 @@ class DesktopVideoTrack(VideoStreamTrack):
                     return None, (time.perf_counter() - t0) * 1000.0
                 return self._last_frame, (time.perf_counter() - t0) * 1000.0
             self._prev_sample = sample
-            arr = np.frombuffer(bgra, dtype=np.uint8).reshape((self.src_h, self.src_w, 4))
+            arr = np.frombuffer(bgra, dtype=np.uint8).reshape((src_h, src_w, 4))
 
         self._last_activity = time.perf_counter()
 
         # Single-pass FFmpeg SIMD libswscale resize + BGRA -> YUV420p (~8ms)
         vf = av.VideoFrame.from_ndarray(arr, format="bgra")
-        if out_w != self.src_w or out_h != self.src_h:
+        if out_w != src_w or out_h != src_h:
             frame = vf.reformat(width=out_w, height=out_h, format="yuv420p", interpolation="FAST_BILINEAR")
         else:
             frame = vf.reformat(format="yuv420p")
@@ -805,6 +903,7 @@ class HostEngine:
     async def _shutdown(self):
         for cid in list(self.peers.keys()):
             await self._close_peer(cid)
+        set_prevent_sleep(False)
 
     async def _close_peer(self, client_id: str):
         st = self.streamers.pop(client_id, None)
@@ -819,6 +918,8 @@ class HostEngine:
                 await pc.close()
             except Exception:
                 pass
+        if not self.peers:
+            set_prevent_sleep(False)
 
     def _run_thread(self):
         self._loop = asyncio.new_event_loop()
@@ -831,10 +932,10 @@ class HostEngine:
         ws_url = f"{signal_url}/ws/room/{device_id}?role=host"
 
         while not self._stop_flag:
-            self.on_status("connecting", "Connecting...")
+            self.on_status("connecting", MESSAGES["status"]["connecting"])
             try:
                 async with websockets.connect(ws_url, ping_interval=25, ping_timeout=15) as ws:
-                    self.on_status("ready", "Ready")
+                    self.on_status("ready", MESSAGES["status"]["ready"])
                     async for raw in ws:
                         if self._stop_flag:
                             break
@@ -847,7 +948,7 @@ class HostEngine:
                         await self._handle_signal(ws, msg)
             except Exception:
                 if not self._stop_flag:
-                    self.on_status("connecting", "Reconnecting...")
+                    self.on_status("connecting", MESSAGES["status"]["reconnecting"])
                     await asyncio.sleep(3)
 
     async def _handle_signal(self, ws, msg: dict):
@@ -868,7 +969,7 @@ class HostEngine:
                         {
                             "type": "error",
                             "targetClientId": client_id,
-                            "message": "รหัสผ่านไม่ถูกต้อง กรุณาตรวจสอบ Password บนโปรแกรม TouchDesk Host",
+                            "message": MESSAGES["errors"]["wrong_password"],
                         }
                     )
                 )
@@ -966,17 +1067,62 @@ class HostEngine:
                             pass
                         return
 
+                    if ptype == "switch_display":
+                        raw_idx = payload.get("index")
+                        if raw_idx is None:
+                            idx, cnt, nw, nh = video_track.set_display(0)
+                        else:
+                            # Protocol uses 0-based displayIndex; convert to 1-based mss monitor index
+                            idx, cnt, nw, nh = video_track.set_display(int(raw_idx) + 1)
+                        zero_idx = max(0, idx - 1)
+                        st = self.streamers.get(client_id)
+                        if st:
+                            st.request_keyframe()
+                        try:
+                            channel.send(
+                                json.dumps(
+                                    {
+                                        "type": "display_changed",
+                                        "displayIndex": zero_idx,
+                                        "index": zero_idx,
+                                        "displayCount": cnt,
+                                        "width": nw,
+                                        "height": nh,
+                                    }
+                                )
+                            )
+                        except Exception:
+                            pass
+                        return
+
+                    if ptype == "clipboard_set":
+                        ok = set_clipboard_text(str(payload.get("text") or ""))
+                        try:
+                            channel.send(json.dumps({"type": "clipboard_ack", "ok": ok}))
+                        except Exception:
+                            pass
+                        return
+
+                    if ptype == "clipboard_get":
+                        text = get_clipboard_text()
+                        try:
+                            channel.send(json.dumps({"type": "clipboard_data", "text": text}))
+                        except Exception:
+                            pass
+                        return
+
                     video_track.mark_active()
-                    handle_input_payload(payload, video_track.out_w, video_track.out_h)
+                    handle_input_payload(payload, video_track.out_w, video_track.out_h, video_track.mon)
 
             @pc.on("connectionstatechange")
             async def on_state_change():
                 if pc.connectionState == "connected":
-                    self.on_status("connected", "Connected (P2P)")
+                    set_prevent_sleep(True)
+                    self.on_status("connected", MESSAGES["status"]["connected"])
                 elif pc.connectionState in ("failed", "closed", "disconnected"):
                     await self._close_peer(client_id)
                     if not self.peers:
-                        self.on_status("ready", "Ready")
+                        self.on_status("ready", MESSAGES["status"]["ready"])
 
             offer = RTCSessionDescription(sdp=msg["sdp"], type="offer")
             await pc.setRemoteDescription(offer)
@@ -992,6 +1138,9 @@ class HostEngine:
                         "width": video_track.out_w,
                         "height": video_track.out_h,
                         "webcodecs": use_webcodecs,
+                        "displayCount": video_track.display_count,
+                        "displayIndex": max(0, video_track.display_index - 1),
+                        "hostVersion": APP_VERSION,
                     }
                 )
             )
@@ -1022,18 +1171,23 @@ def build_tray_icon_image() -> Image.Image:
 class TouchDeskHostApp:
     def __init__(self):
         self.cfg = load_or_create_config()
+        if not self.cfg.get("res_mode"):
+            self.cfg["res_mode"] = "auto"
+            save_config(self.cfg)
         self.tray_icon: Optional[pystray.Icon] = None
+        self._checking_update = False
 
         self.root = tk.Tk()
-        self.root.title("TouchDesk Host")
-        self.root.geometry("380x400")
+        self.root.title(MESSAGES["window"]["title"].format(version=APP_VERSION))
+        win_w, win_h = 440, 360
+        self.root.geometry(f"{win_w}x{win_h}")
         self.root.resizable(False, False)
         self.root.configure(bg="#F6F6F4")
 
         self.root.update_idletasks()
-        sx = (self.root.winfo_screenwidth() - 380) // 2
-        sy = (self.root.winfo_screenheight() - 400) // 2
-        self.root.geometry(f"380x400+{sx}+{sy}")
+        sx = (self.root.winfo_screenwidth() - win_w) // 2
+        sy = (self.root.winfo_screenheight() - win_h) // 2
+        self.root.geometry(f"{win_w}x{win_h}+{sx}+{sy}")
 
         self.service_mode = is_service_running()
         self._build_ui()
@@ -1041,11 +1195,14 @@ class TouchDeskHostApp:
 
         self.engine: Optional[HostEngine] = None
         if self.service_mode:
-            self._update_status_ui("#16A34A", "Service Active (Lock Screen OK)")
+            self._update_status_ui("#16A34A", MESSAGES["status"]["service_active"])
         else:
             self.engine = HostEngine(self.cfg, self._on_engine_status)
             self.engine.start()
+
         self._start_tray()
+        self._schedule_auto_service_setup()
+        self.root.after(2000, lambda: self._run_update_check(silent=True))
 
     def _build_ui(self):
         outer = tk.Frame(self.root, bg="#F6F6F4", padx=20, pady=18)
@@ -1054,13 +1211,26 @@ class TouchDeskHostApp:
         header = tk.Frame(outer, bg="#F6F6F4")
         header.pack(fill="x", pady=(0, 14))
 
+        title_group = tk.Frame(header, bg="#F6F6F4")
+        title_group.pack(side="left")
+
         tk.Label(
-            header,
-            text="TouchDesk Host",
+            title_group,
+            text=MESSAGES["window"]["header_title"],
             bg="#F6F6F4",
             fg="#141413",
             font=("Segoe UI Semibold", 13),
         ).pack(side="left")
+
+        tk.Label(
+            title_group,
+            text=MESSAGES["window"]["version_badge"].format(version=APP_VERSION),
+            bg="#ECECE8",
+            fg="#5C5C58",
+            font=("Segoe UI", 8, "bold"),
+            padx=6,
+            pady=1,
+        ).pack(side="left", padx=(8, 0))
 
         pill = tk.Frame(header, bg="#FFFFFF", highlightbackground="#E4E4E0", highlightthickness=1, padx=10, pady=3)
         pill.pack(side="right")
@@ -1070,14 +1240,24 @@ class TouchDeskHostApp:
         self.dot_id = self.status_dot.create_oval(1, 1, 7, 7, fill="#D97706", outline="")
 
         self.status_label = tk.Label(
-            pill, text="Connecting...", bg="#FFFFFF", fg="#5C5C58", font=("Segoe UI", 9)
+            pill,
+            text=MESSAGES["status"]["connecting"],
+            bg="#FFFFFF",
+            fg="#5C5C58",
+            font=("Segoe UI", 8),
         )
         self.status_label.pack(side="left")
 
         card = tk.Frame(outer, bg="#FFFFFF", highlightbackground="#E4E4E0", highlightthickness=1, padx=18, pady=18)
         card.pack(fill="both", expand=True)
 
-        tk.Label(card, text="Your ID", bg="#FFFFFF", fg="#5C5C58", font=("Segoe UI", 9)).pack(anchor="w")
+        tk.Label(
+            card,
+            text=MESSAGES["fields"]["device_id"],
+            bg="#FFFFFF",
+            fg="#5C5C58",
+            font=("Segoe UI", 9),
+        ).pack(anchor="w")
         id_row = tk.Frame(card, bg="#FFFFFF")
         id_row.pack(fill="x", pady=(2, 14))
 
@@ -1092,7 +1272,7 @@ class TouchDeskHostApp:
 
         self.copy_id_btn = tk.Button(
             id_row,
-            text="Copy",
+            text=MESSAGES["buttons"]["copy"],
             command=self._copy_id,
             bg="#F0F0ED",
             fg="#141413",
@@ -1107,9 +1287,15 @@ class TouchDeskHostApp:
 
         tk.Frame(card, height=1, bg="#ECECE8").pack(fill="x", pady=(0, 14))
 
-        tk.Label(card, text="Password", bg="#FFFFFF", fg="#5C5C58", font=("Segoe UI", 9)).pack(anchor="w")
+        tk.Label(
+            card,
+            text=MESSAGES["fields"]["password"],
+            bg="#FFFFFF",
+            fg="#5C5C58",
+            font=("Segoe UI", 9),
+        ).pack(anchor="w")
         pw_row = tk.Frame(card, bg="#FFFFFF")
-        pw_row.pack(fill="x", pady=(2, 16))
+        pw_row.pack(fill="x", pady=(2, 18))
 
         self.pw_var = tk.StringVar(value=self.cfg["password"])
         tk.Label(
@@ -1125,7 +1311,7 @@ class TouchDeskHostApp:
 
         self.copy_pw_btn = tk.Button(
             btn_group,
-            text="Copy",
+            text=MESSAGES["buttons"]["copy"],
             command=self._copy_pw,
             bg="#F0F0ED",
             fg="#141413",
@@ -1140,7 +1326,7 @@ class TouchDeskHostApp:
 
         tk.Button(
             btn_group,
-            text="Edit",
+            text=MESSAGES["buttons"]["change_password"],
             command=self._change_password,
             bg="#141413",
             fg="#FFFFFF",
@@ -1154,13 +1340,12 @@ class TouchDeskHostApp:
         ).pack(side="left")
 
         actions = tk.Frame(card, bg="#FFFFFF")
-        actions.pack(fill="x", pady=(4, 0))
+        actions.pack(fill="x", pady=(6, 0))
 
-        cur_mode = str(self.cfg.get("res_mode", "auto")).upper()
-        self.quality_btn = tk.Button(
+        self.update_btn = tk.Button(
             actions,
-            text=f"Res: {cur_mode}",
-            command=self._cycle_quality,
+            text=MESSAGES["buttons"]["check_update"],
+            command=self._check_update_manual,
             bg="#F0F0ED",
             fg="#141413",
             activebackground="#E7E7E3",
@@ -1170,16 +1355,17 @@ class TouchDeskHostApp:
             font=("Segoe UI", 9),
             cursor="hand2",
         )
-        self.quality_btn.pack(side="left", padx=(0, 6))
+        self.update_btn.pack(side="left", fill="x", expand=True, padx=(0, 6))
 
         tk.Button(
             actions,
-            text="Tray",
+            text=MESSAGES["buttons"]["minimize_tray"],
             command=self.hide_to_tray,
             bg="#F0F0ED",
             fg="#141413",
             activebackground="#E7E7E3",
             relief="flat",
+            padx=10,
             pady=7,
             font=("Segoe UI", 9),
             cursor="hand2",
@@ -1187,7 +1373,7 @@ class TouchDeskHostApp:
 
         tk.Button(
             actions,
-            text="Quit",
+            text=MESSAGES["buttons"]["quit"],
             command=self.quit_app,
             bg="#FFFFFF",
             fg="#DC2626",
@@ -1196,38 +1382,60 @@ class TouchDeskHostApp:
             highlightbackground="#FECACA",
             highlightthickness=1,
             relief="flat",
-            padx=14,
+            padx=12,
             pady=7,
             font=("Segoe UI", 9),
             cursor="hand2",
         ).pack(side="right")
 
-        # Service toggle row (enables Lock Screen & UAC remote control as SYSTEM)
-        svc_row = tk.Frame(card, bg="#FFFFFF")
-        svc_row.pack(fill="x", pady=(10, 0))
-
-        self.svc_btn = tk.Button(
-            svc_row,
-            text="Uninstall Service" if self.service_mode else "Install Service (คุมตอนจอล็อกได้)",
-            command=self._toggle_service,
-            bg="#141413" if not self.service_mode else "#F0F0ED",
-            fg="#FFFFFF" if not self.service_mode else "#141413",
-            activebackground="#2C2C29",
-            activeforeground="#FFFFFF",
-            relief="flat",
-            pady=7,
-            font=("Segoe UI", 9),
-            cursor="hand2",
-        )
-        self.svc_btn.pack(fill="x")
-
         tk.Label(
             outer,
-            text="Connect from: touchdesk.pages.dev",
+            text=MESSAGES["window"]["footer_url"],
             bg="#F6F6F4",
             fg="#8A8A85",
             font=("Segoe UI", 8),
-        ).pack(pady=(10, 0))
+        ).pack(pady=(12, 0))
+
+    def _schedule_auto_service_setup(self):
+        if not getattr(sys, "frozen", False):
+            return
+        try:
+            is_admin = bool(ctypes.windll.shell32.IsUserAnAdmin())
+        except Exception:
+            is_admin = False
+        if not is_admin:
+            return
+        threading.Thread(target=self._auto_setup_service_bg, daemon=True).start()
+
+    def _auto_setup_service_bg(self):
+        try:
+            cur_exe = Path(sys.executable).resolve()
+            need_install = not is_service_running()
+            if not need_install:
+                try:
+                    need_install = (not INSTALLED_EXE.exists()) or (
+                        INSTALLED_EXE.stat().st_size != cur_exe.stat().st_size
+                    )
+                except Exception:
+                    need_install = True
+            if not need_install:
+                return
+
+            if self.engine is not None:
+                self.engine.stop()
+                self.engine = None
+            save_config(self.cfg)
+            ok, _ = install_service()
+            if ok:
+                self.service_mode = True
+                self._on_engine_status("ready", MESSAGES["status"]["service_active"])
+            elif not self.service_mode and self.engine is None:
+                self.engine = HostEngine(self.cfg, self._on_engine_status)
+                self.engine.start()
+        except Exception:
+            if not self.service_mode and self.engine is None:
+                self.engine = HostEngine(self.cfg, self._on_engine_status)
+                self.engine.start()
 
     def _on_engine_status(self, state: str, text: str):
         color = "#16A34A" if state in ("ready", "connected") else "#D97706"
@@ -1243,79 +1451,121 @@ class TouchDeskHostApp:
     def _copy_id(self):
         self.root.clipboard_clear()
         self.root.clipboard_append(self.cfg["device_id"])
-        self.copy_id_btn.config(text="Copied")
-        self.root.after(1200, lambda: self.copy_id_btn.config(text="Copy"))
+        self.copy_id_btn.config(text=MESSAGES["buttons"]["copied"])
+        self.root.after(1200, lambda: self.copy_id_btn.config(text=MESSAGES["buttons"]["copy"]))
 
     def _copy_pw(self):
         self.root.clipboard_clear()
         self.root.clipboard_append(self.cfg["password"])
-        self.copy_pw_btn.config(text="Copied")
-        self.root.after(1200, lambda: self.copy_pw_btn.config(text="Copy"))
+        self.copy_pw_btn.config(text=MESSAGES["buttons"]["copied"])
+        self.root.after(1200, lambda: self.copy_pw_btn.config(text=MESSAGES["buttons"]["copy"]))
 
     def _change_password(self):
         new_pw = simpledialog.askstring(
-            "Permanent Password",
-            "Enter a new permanent password:",
+            MESSAGES["dialogs"]["password_change_title"],
+            MESSAGES["dialogs"]["password_change_prompt"],
             initialvalue=self.cfg["password"],
             parent=self.root,
         )
         if new_pw is not None:
             new_pw = new_pw.strip()
             if len(new_pw) < 4:
-                messagebox.showwarning("Password too short", "Please enter at least 4 characters.")
+                messagebox.showwarning(
+                    MESSAGES["dialogs"]["password_warning_title"],
+                    MESSAGES["errors"]["password_too_short"],
+                    parent=self.root,
+                )
                 return
             self.cfg["password"] = new_pw
             save_config(self.cfg)
             self.pw_var.set(new_pw)
 
-    def _cycle_quality(self):
-        order = ["auto", "1080p", "720p", "540p"]
-        cur = str(self.cfg.get("res_mode", "auto"))
-        nxt = order[(order.index(cur) + 1) % len(order)] if cur in order else "auto"
-        self.cfg["res_mode"] = nxt
-        if nxt in RES_PRESETS:
-            self.cfg["max_width"] = RES_PRESETS[nxt][0]
-        save_config(self.cfg)
-        self.quality_btn.config(text=f"Res: {nxt.upper()}")
-        if self.engine:
-            self.engine.apply_resolution_all(nxt)
+    def _check_update_manual(self):
+        self._run_update_check(silent=False)
 
-    def _toggle_service(self):
-        if self.service_mode:
-            ok, msg = uninstall_service()
-            if ok:
-                self.service_mode = False
-                self.svc_btn.config(
-                    text="Install Service (คุมตอนจอล็อกได้)", bg="#141413", fg="#FFFFFF"
+    def _run_update_check(self, silent: bool = False):
+        if self._checking_update:
+            return
+        self._checking_update = True
+        if not silent:
+            self.update_btn.config(state="disabled", text=MESSAGES["buttons"]["checking_update"])
+
+        def _worker():
+            res = check_for_update(APP_VERSION)
+            try:
+                self.root.after(0, lambda: self._handle_update_result(res, silent))
+            except Exception:
+                self._checking_update = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _handle_update_result(self, res: dict, silent: bool):
+        self._checking_update = False
+        self.update_btn.config(state="normal", text=MESSAGES["buttons"]["check_update"])
+
+        if not res.get("ok"):
+            if not silent:
+                messagebox.showerror(
+                    MESSAGES["dialogs"]["update_error_title"],
+                    str(res.get("error") or MESSAGES["errors"]["update_check_failed"]),
+                    parent=self.root,
                 )
-                self.engine = HostEngine(self.cfg, self._on_engine_status)
-                self.engine.start()
-                messagebox.showinfo("TouchDesk Service", msg, parent=self.root)
-            else:
-                messagebox.showerror("Uninstall Failed", msg, parent=self.root)
-        else:
-            if self.engine:
-                self.engine.stop()
-                self.engine = None
-            save_config(self.cfg)
-            ok, msg = install_service()
-            if ok:
-                self.service_mode = True
-                self.svc_btn.config(text="Uninstall Service", bg="#F0F0ED", fg="#141413")
-                self._update_status_ui("#16A34A", "Service Active (Lock Screen OK)")
-                messagebox.showinfo("TouchDesk Service", msg, parent=self.root)
-            else:
-                self.engine = HostEngine(self.cfg, self._on_engine_status)
-                self.engine.start()
-                messagebox.showerror("Install Failed", msg, parent=self.root)
+            return
+
+        if res.get("has_update"):
+            latest = str(res.get("latest_version") or "")
+            download_url = str(res.get("download_url") or "")
+            confirmed = messagebox.askyesno(
+                MESSAGES["dialogs"]["update_available_title"],
+                MESSAGES["dialogs"]["update_available_body"].format(latest=latest, current=APP_VERSION),
+                parent=self.root,
+            )
+            if confirmed and download_url:
+                self._apply_update_async(download_url, latest)
+            return
+
+        if not silent:
+            messagebox.showinfo(
+                MESSAGES["dialogs"]["up_to_date_title"],
+                MESSAGES["dialogs"]["up_to_date_body"].format(version=APP_VERSION),
+                parent=self.root,
+            )
+
+    def _apply_update_async(self, download_url: str, target_version: str):
+        self._checking_update = True
+        self.update_btn.config(state="disabled", text=MESSAGES["buttons"]["updating"])
+
+        def _worker():
+            ok, err_msg = download_and_apply_update(download_url, target_version)
+
+            def _finish():
+                self._checking_update = False
+                if ok:
+                    self.quit_app()
+                else:
+                    self.update_btn.config(state="normal", text=MESSAGES["buttons"]["check_update"])
+                    messagebox.showerror(
+                        MESSAGES["dialogs"]["update_error_title"],
+                        err_msg or MESSAGES["errors"]["update_download_failed"],
+                        parent=self.root,
+                    )
+
+            try:
+                self.root.after(0, _finish)
+            except Exception:
+                self._checking_update = False
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _start_tray(self):
         menu = pystray.Menu(
-            pystray.MenuItem("Open TouchDesk Host", lambda: self.root.after(0, self.show_window), default=True),
-            pystray.MenuItem("Copy ID", lambda: self.root.after(0, self._copy_id)),
-            pystray.MenuItem("Quit", lambda: self.root.after(0, self.quit_app)),
+            pystray.MenuItem(MESSAGES["tray"]["open"], lambda: self.root.after(0, self.show_window), default=True),
+            pystray.MenuItem(MESSAGES["tray"]["copy_id"], lambda: self.root.after(0, self._copy_id)),
+            pystray.MenuItem(MESSAGES["tray"]["check_update"], lambda: self.root.after(0, self._check_update_manual)),
+            pystray.MenuItem(MESSAGES["tray"]["quit"], lambda: self.root.after(0, self.quit_app)),
         )
-        self.tray_icon = pystray.Icon("TouchDeskHost", build_tray_icon_image(), "TouchDesk Host", menu)
+        tooltip = MESSAGES["tray"]["tooltip"].format(version=APP_VERSION)
+        self.tray_icon = pystray.Icon("TouchDeskHost", build_tray_icon_image(), tooltip, menu)
         threading.Thread(target=self.tray_icon.run, daemon=True).start()
 
     def hide_to_tray(self):
@@ -1327,6 +1577,7 @@ class TouchDeskHostApp:
         self.root.focus_force()
 
     def quit_app(self):
+        set_prevent_sleep(False)
         if self.engine:
             self.engine.stop()
         if self.tray_icon:
@@ -1348,8 +1599,8 @@ def acquire_single_instance_mutex():
     if ctypes.get_last_error() == 183:
         user32.MessageBoxW(
             0,
-            "TouchDesk Host is already running.\nCheck the System Tray icon near the clock.",
-            "TouchDesk Host",
+            MESSAGES["dialogs"]["already_running_body"],
+            MESSAGES["dialogs"]["already_running_title"],
             0x40,
         )
         return None
@@ -1364,7 +1615,59 @@ def run_headless_system_worker():
     engine._run_thread()
 
 
+def _emit_smoke_test_line(text: str) -> None:
+    """Emit stdout cleanly even inside a PyInstaller --noconsole Windows binary."""
+    line = text + "\n"
+    if sys.stdout is not None and type(sys.stdout).__name__ != "NullWriter":
+        try:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+            return
+        except Exception:
+            pass
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetStdHandle.argtypes = [wintypes.DWORD]
+        k32.GetStdHandle.restype = wintypes.HANDLE
+        k32.AttachConsole.argtypes = [wintypes.DWORD]
+        k32.AttachConsole.restype = wintypes.BOOL
+        k32.WriteFile.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+            ctypes.c_void_p,
+        ]
+        k32.WriteFile.restype = wintypes.BOOL
+        std_out = wintypes.DWORD(0xFFFFFFF5)  # STD_OUTPUT_HANDLE (-11)
+        invalid_handle = ctypes.c_void_p(-1).value
+        h_out = k32.GetStdHandle(std_out)
+        if not h_out or h_out == invalid_handle:
+            k32.AttachConsole(wintypes.DWORD(0xFFFFFFFF))  # ATTACH_PARENT_PROCESS
+            h_out = k32.GetStdHandle(std_out)
+        if h_out and h_out != invalid_handle:
+            data = line.encode("utf-8")
+            written = wintypes.DWORD(0)
+            k32.WriteFile(h_out, data, len(data), ctypes.byref(written), None)
+    except Exception:
+        pass
+
+
+def run_smoke_test() -> int:
+    """Verify bundled modules & runtime dependencies without opening GUI or mutex."""
+    assert isinstance(APP_VERSION, str) and len(APP_VERSION) > 0
+    assert isinstance(MESSAGES, dict) and "window" in MESSAGES and "errors" in MESSAGES
+    assert callable(check_for_update)
+    assert callable(get_clipboard_text)
+    assert av is not None and np is not None and RTCPeerConnection is not None and mss is not None
+    _emit_smoke_test_line(f"SMOKE_TEST_OK v{APP_VERSION}")
+    return 0
+
+
 if __name__ == "__main__":
+    if "--smoke-test" in sys.argv:
+        sys.exit(run_smoke_test())
+
     if "--service" in sys.argv:
         try:
             run_as_windows_service()

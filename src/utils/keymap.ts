@@ -5,14 +5,14 @@ import type { KeyDefinition, ShortcutPreset } from '../types/rustdesk';
  * who lack Esc, Win, Alt, Ctrl, Fn keys on Safari's native keyboard.
  */
 export const SHORTCUT_PRESETS: ShortcutPreset[] = [
-  { id: 'copy', label: 'Ctrl+C', keys: ['Control', 'c'], description: 'Copy' },
-  { id: 'paste', label: 'Ctrl+V', keys: ['Control', 'v'], description: 'Paste' },
-  { id: 'undo', label: 'Ctrl+Z', keys: ['Control', 'z'], description: 'Undo' },
-  { id: 'select-all', label: 'Ctrl+A', keys: ['Control', 'a'], description: 'Select All' },
-  { id: 'alt-tab', label: 'Alt+Tab', keys: ['Alt', 'Tab'], description: 'Switch Window' },
-  { id: 'win-d', label: 'Win+D', keys: ['Meta', 'd'], description: 'Show Desktop' },
-  { id: 'alt-f4', label: 'Alt+F4', keys: ['Alt', 'F4'], description: 'Close App' },
-  { id: 'cad', label: 'Ctrl+Alt+Del', keys: ['Control', 'Alt', 'Delete'], description: 'Security Screen' },
+  { id: 'copy', label: 'Ctrl+C', keys: ['Control', 'c'], description: 'คัดลอก' },
+  { id: 'paste', label: 'Ctrl+V', keys: ['Control', 'v'], description: 'วาง' },
+  { id: 'undo', label: 'Ctrl+Z', keys: ['Control', 'z'], description: 'เลิกทำ' },
+  { id: 'select-all', label: 'Ctrl+A', keys: ['Control', 'a'], description: 'เลือกทั้งหมด' },
+  { id: 'alt-tab', label: 'Alt+Tab', keys: ['Alt', 'Tab'], description: 'สลับหน้าต่าง' },
+  { id: 'win-d', label: 'Win+D', keys: ['Meta', 'd'], description: 'แสดงเดสก์ท็อป' },
+  { id: 'alt-f4', label: 'Alt+F4', keys: ['Alt', 'F4'], description: 'ปิดโปรแกรม' },
+  { id: 'cad', label: 'Ctrl+Alt+Del', keys: ['Control', 'Alt', 'Delete'], description: 'หน้าจอความปลอดภัย' },
 ];
 
 export const FUNCTION_ROW: KeyDefinition[] = [

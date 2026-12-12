@@ -86,6 +86,10 @@ export interface RemoteSessionStats {
   codec: string;
   serverLabel: string;
   isDemo: boolean;
+  displayIndex?: number;
+  displayCount?: number;
+  decoderMode?: string;
+  hostVersion?: string;
 }
 
 export interface KeyDefinition {
