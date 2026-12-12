@@ -9,6 +9,18 @@ interface TelemetryHudProps {
   onClose: () => void;
 }
 
+function formatQualityLabel(preset: RemoteSessionStats['qualityPreset']): string {
+  if (preset === 'high') return MESSAGES.controls.qualityHigh;
+  if (preset === 'low') return MESSAGES.controls.qualityLow;
+  return MESSAGES.controls.qualityBalanced;
+}
+
+function formatFingerprintShort(fp: string): string {
+  const clean = fp.trim().toUpperCase();
+  if (clean.length <= 23) return clean;
+  return `${clean.slice(0, 23)}…`;
+}
+
 export const TelemetryHud: React.FC<TelemetryHudProps> = ({
   visible,
   stats,
@@ -20,6 +32,12 @@ export const TelemetryHud: React.FC<TelemetryHudProps> = ({
     stats.latencyMs < 30 ? 'good' : stats.latencyMs < 80 ? 'warn' : 'bad';
   const displayCount = stats.displayCount ?? 1;
   const displayIndex = stats.displayIndex ?? 0;
+
+  const audioStatusLabel = stats.audioEnabled
+    ? MESSAGES.telemetry.audioOn
+    : stats.audioAvailable === false
+    ? MESSAGES.telemetry.audioUnavailable
+    : MESSAGES.telemetry.audioOff;
 
   return (
     <aside
@@ -81,11 +99,36 @@ export const TelemetryHud: React.FC<TelemetryHudProps> = ({
           <span className="telemetry-value">{stats.decoderMode || stats.codec}</span>
         </div>
 
+        {!stats.isDemo && (
+          <>
+            <div className="telemetry-row">
+              <span className="telemetry-label">{MESSAGES.telemetry.quality}</span>
+              <span className="telemetry-value">
+                {formatQualityLabel(stats.qualityPreset)}
+              </span>
+            </div>
+
+            <div className="telemetry-row">
+              <span className="telemetry-label">{MESSAGES.telemetry.audio}</span>
+              <span className="telemetry-value">{audioStatusLabel}</span>
+            </div>
+          </>
+        )}
+
         {displayCount > 1 && (
           <div className="telemetry-row">
             <span className="telemetry-label">{MESSAGES.telemetry.display}</span>
             <span className="telemetry-value">
               {MESSAGES.telemetry.displayValue(displayIndex, displayCount)}
+            </span>
+          </div>
+        )}
+
+        {!stats.isDemo && stats.e2eFingerprint && (
+          <div className="telemetry-row">
+            <span className="telemetry-label">{MESSAGES.telemetry.e2eFingerprint}</span>
+            <span className="telemetry-value" title={stats.e2eFingerprint}>
+              {formatFingerprintShort(stats.e2eFingerprint)}
             </span>
           </div>
         )}

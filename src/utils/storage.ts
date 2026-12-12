@@ -2,8 +2,16 @@ import type { ConnectionParams, SavedHost, ServerConfig, MouseMode } from '../ty
 
 const HOSTS_KEY = 'rustdesk_touch_saved_hosts_v1';
 const PREFS_KEY = 'rustdesk_touch_prefs_v1';
+const CLIENT_DEVICE_ID_KEY = 'touchdesk_client_device_id_v1';
+const CUSTOM_TURN_KEY = 'touchdesk_custom_turn_v1';
 export const ACTIVE_SESSION_KEY = 'touchdesk_active_session_v12';
 const MAX_HOSTS = 20;
+
+export interface CustomTurnConfig {
+  turnUrl: string;
+  turnUsername: string;
+  turnCredential: string;
+}
 
 export const DEFAULT_SERVER_CONFIG: ServerConfig = {
   idServer: 'rs-ny.rustdesk.com',
@@ -12,6 +20,9 @@ export const DEFAULT_SERVER_CONFIG: ServerConfig = {
   relayPort: 21117,
   publicKey: '',
   wsGatewayUrl: '',
+  turnUrl: '',
+  turnUsername: '',
+  turnCredential: '',
 };
 
 export interface UserPreferences {
@@ -54,18 +65,26 @@ export function loadSavedHosts(): SavedHost[] {
 
 export function saveHost(host: Omit<SavedHost, 'id' | 'lastConnectedAt'>): SavedHost[] {
   const cleanId = normalizeRemoteId(host.remoteId);
-  const existing = loadSavedHosts().filter(
+  const all = loadSavedHosts();
+  const prev = all.find((h) => normalizeRemoteId(h.remoteId) === cleanId);
+  const existing = all.filter(
     (h) => normalizeRemoteId(h.remoteId) !== cleanId
   );
+
+  const mergedMacs =
+    host.macAddresses && host.macAddresses.length > 0
+      ? host.macAddresses
+      : prev?.macAddresses;
 
   const entry: SavedHost = {
     id: `${cleanId}-${Date.now()}`,
     remoteId: cleanId,
-    alias: host.alias.trim() || `Device ${formatRemoteId(cleanId)}`,
+    alias: host.alias.trim() || prev?.alias || `Device ${formatRemoteId(cleanId)}`,
     password: host.rememberPassword ? host.password : undefined,
     rememberPassword: host.rememberPassword,
     server: { ...DEFAULT_SERVER_CONFIG, ...host.server },
     lastConnectedAt: Date.now(),
+    ...(mergedMacs && mergedMacs.length > 0 ? { macAddresses: mergedMacs } : {}),
   };
 
   const next = [entry, ...existing].slice(0, MAX_HOSTS);
@@ -75,6 +94,104 @@ export function saveHost(host: Omit<SavedHost, 'id' | 'lastConnectedAt'>): Saved
     // Ignore quota errors in private browsing
   }
   return next;
+}
+
+export function getOrCreateClientDeviceId(): string {
+  try {
+    const existing = localStorage.getItem(CLIENT_DEVICE_ID_KEY);
+    if (existing && existing.trim().length >= 8) {
+      return existing.trim();
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+
+  let hex = '';
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    const bytes = new Uint8Array(4);
+    crypto.getRandomValues(bytes);
+    hex = Array.from(bytes)
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('')
+      .toUpperCase();
+  } else {
+    hex = Math.floor(Math.random() * 0xffffffff)
+      .toString(16)
+      .padStart(8, '0')
+      .toUpperCase();
+  }
+
+  const deviceId = `TD-WEB-${hex}`;
+  try {
+    localStorage.setItem(CLIENT_DEVICE_ID_KEY, deviceId);
+  } catch {
+    // Ignore storage write errors
+  }
+  return deviceId;
+}
+
+export function updateSavedHostMacs(remoteId: string, macAddresses: string[]): void {
+  const cleanId = normalizeRemoteId(remoteId);
+  const cleanedMacs = Array.from(
+    new Set(
+      macAddresses
+        .map((m) => String(m).trim().toUpperCase())
+        .filter((m) => m.length >= 11)
+    )
+  );
+  if (!cleanId || cleanedMacs.length === 0) return;
+
+  const hosts = loadSavedHosts();
+  let changed = false;
+  const next = hosts.map((h) => {
+    if (normalizeRemoteId(h.remoteId) === cleanId) {
+      changed = true;
+      return { ...h, macAddresses: cleanedMacs };
+    }
+    return h;
+  });
+
+  if (!changed) return;
+  try {
+    localStorage.setItem(HOSTS_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function loadCustomTurnConfig(): CustomTurnConfig {
+  try {
+    const raw = localStorage.getItem(CUSTOM_TURN_KEY);
+    if (!raw) {
+      return { turnUrl: '', turnUsername: '', turnCredential: '' };
+    }
+    const parsed = JSON.parse(raw) as Partial<CustomTurnConfig>;
+    return {
+      turnUrl: typeof parsed.turnUrl === 'string' ? parsed.turnUrl : '',
+      turnUsername: typeof parsed.turnUsername === 'string' ? parsed.turnUsername : '',
+      turnCredential: typeof parsed.turnCredential === 'string' ? parsed.turnCredential : '',
+    };
+  } catch {
+    return { turnUrl: '', turnUsername: '', turnCredential: '' };
+  }
+}
+
+export function saveCustomTurnConfig(cfg: Partial<CustomTurnConfig>): CustomTurnConfig {
+  const clean: CustomTurnConfig = {
+    turnUrl: (cfg.turnUrl ?? '').trim(),
+    turnUsername: (cfg.turnUsername ?? '').trim(),
+    turnCredential: cfg.turnCredential ?? '',
+  };
+  try {
+    if (!clean.turnUrl && !clean.turnUsername && !clean.turnCredential) {
+      localStorage.removeItem(CUSTOM_TURN_KEY);
+    } else {
+      localStorage.setItem(CUSTOM_TURN_KEY, JSON.stringify(clean));
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return clean;
 }
 
 export function removeSavedHost(remoteId: string): SavedHost[] {

@@ -106,7 +106,17 @@ def install_service() -> tuple[bool, str]:
         time.sleep(1.2)
 
         if src.resolve() != INSTALLED_EXE.resolve():
-            shutil.copy2(str(src), str(INSTALLED_EXE))
+            last_copy_err = None
+            for _attempt in range(5):
+                try:
+                    shutil.copy2(str(src), str(INSTALLED_EXE))
+                    last_copy_err = None
+                    break
+                except Exception as exc:
+                    last_copy_err = exc
+                    time.sleep(0.8)
+            if last_copy_err is not None:
+                raise last_copy_err
 
         bin_path = f'"{INSTALLED_EXE}" --service'
 

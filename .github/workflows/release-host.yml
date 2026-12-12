@@ -24,15 +24,15 @@ jobs:
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install numpy av aiortc mss dxcam comtypes pynput pillow pystray websockets pyinstaller
+          python -m pip install numpy av aiortc mss dxcam comtypes pynput pillow pystray websockets PyAudioWPatch pyinstaller
 
       - name: Build and verify TouchDesk Host Win64 executable
         shell: pwsh
         env:
-          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'v1.2.0' }}
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'v1.2.1' }}
         run: |
           $versionedName = "TouchDesk-Host-$($env:RELEASE_TAG)-Win64"
-          python -m PyInstaller --noconfirm --clean --onefile --noconsole --uac-admin --name $versionedName --paths host-agent --hidden-import=messages --hidden-import=updater --hidden-import=clipboard_win32 --hidden-import=win_service --hidden-import=numpy --collect-all=numpy --collect-all=dxcam --collect-all=comtypes --collect-all=aiortc --collect-all=aioice --collect-all=pyee --collect-all=av --collect-all=pystray --collect-all=cryptography --collect-all=websockets --collect-all=mss --hidden-import=PIL._tkinter_finder --hidden-import=pystray._win32 host-agent/app.py
+          python -m PyInstaller --noconfirm --clean --onefile --noconsole --uac-admin --name $versionedName --paths host-agent --hidden-import=messages --hidden-import=updater --hidden-import=clipboard_win32 --hidden-import=win_service --hidden-import=audio_loopback --hidden-import=file_transfer --hidden-import=security_manager --hidden-import=privacy_curtain --hidden-import=numpy --collect-all=numpy --collect-all=dxcam --collect-all=comtypes --collect-all=aiortc --collect-all=aioice --collect-all=pyee --collect-all=av --collect-all=pystray --collect-all=cryptography --collect-all=websockets --collect-all=mss --collect-all=pyaudiowpatch --hidden-import=PIL._tkinter_finder --hidden-import=pystray._win32 host-agent/app.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $versionedExe = "dist/$versionedName.exe"
           Copy-Item -Force $versionedExe "dist/TouchDesk-Host-Win64.exe"
@@ -42,9 +42,9 @@ jobs:
       - name: Publish GitHub Release with TouchDesk Host Win64 artifacts
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'v1.2.0' }}
-          name: TouchDesk Host ${{ github.ref_type == 'tag' && github.ref_name || 'v1.2.0' }}
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'v1.2.1' }}
+          name: TouchDesk Host ${{ github.ref_type == 'tag' && github.ref_name || 'v1.2.1' }}
           generate_release_notes: true
           files: |
-            dist/TouchDesk-Host-${{ github.ref_type == 'tag' && github.ref_name || 'v1.2.0' }}-Win64.exe
+            dist/TouchDesk-Host-${{ github.ref_type == 'tag' && github.ref_name || 'v1.2.1' }}-Win64.exe
             dist/TouchDesk-Host-Win64.exe

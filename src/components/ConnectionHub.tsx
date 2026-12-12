@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Monitor,
   Eye,
@@ -9,13 +9,20 @@ import {
   Download,
   SlidersHorizontal,
   RotateCcw,
+  Copy,
+  Check,
+  Power,
 } from 'lucide-react';
 import type { ConnectionParams, SavedHost } from '../types/rustdesk';
 import {
   DEFAULT_SERVER_CONFIG,
   formatRemoteId,
+  getOrCreateClientDeviceId,
+  loadCustomTurnConfig,
   normalizeRemoteId,
+  saveCustomTurnConfig,
 } from '../utils/storage';
+import { triggerWakeOnLan } from '../core/client';
 import {
   HOST_DOWNLOAD_URL,
   MESSAGES,
@@ -53,7 +60,18 @@ export const ConnectionHub: React.FC<ConnectionHubProps> = ({
 
   const [showServerPanel, setShowServerPanel] = useState(false);
   const [wsGatewayUrl, setWsGatewayUrl] = useState<string>(() => loadSavedGateway());
+  const initialTurn = useMemo(() => loadCustomTurnConfig(), []);
+  const [turnUrl, setTurnUrl] = useState<string>(initialTurn.turnUrl);
+  const [turnUsername, setTurnUsername] = useState<string>(initialTurn.turnUsername);
+  const [turnCredential, setTurnCredential] = useState<string>(initialTurn.turnCredential);
   const [serverNotice, setServerNotice] = useState<string | null>(null);
+
+  const clientDeviceId = useMemo(() => getOrCreateClientDeviceId(), []);
+  const [copiedDeviceId, setCopiedDeviceId] = useState(false);
+
+  const [wolToast, setWolToast] = useState<{ text: string; isError: boolean } | null>(null);
+  const [wolBusyId, setWolBusyId] = useState<string | null>(null);
+  const wolToastTimer = useRef<number | null>(null);
 
   // Support optional 1-click query prefill (?id=...&pw=...)
   useEffect(() => {
@@ -62,7 +80,16 @@ export const ConnectionHub: React.FC<ConnectionHubProps> = ({
     const qPw = q.get('pw');
     if (qId) setRemoteId(formatRemoteId(qId));
     if (qPw) setPassword(qPw);
+    return () => {
+      if (wolToastTimer.current) window.clearTimeout(wolToastTimer.current);
+    };
   }, []);
+
+  const showWolToast = (text: string, isError = false) => {
+    setWolToast({ text, isError });
+    if (wolToastTimer.current) window.clearTimeout(wolToastTimer.current);
+    wolToastTimer.current = window.setTimeout(() => setWolToast(null), 2600);
+  };
 
   const handleIdChange = (raw: string) => {
     const digits = raw.replace(/[^\d]/g, '').slice(0, 12);
@@ -73,6 +100,9 @@ export const ConnectionHub: React.FC<ConnectionHubProps> = ({
   const buildServerConfig = () => ({
     ...DEFAULT_SERVER_CONFIG,
     wsGatewayUrl: wsGatewayUrl.trim(),
+    turnUrl: turnUrl.trim(),
+    turnUsername: turnUsername.trim(),
+    turnCredential,
   });
 
   const handleSaveGateway = () => {
@@ -83,19 +113,60 @@ export const ConnectionHub: React.FC<ConnectionHubProps> = ({
     } catch {
       // Ignore storage errors
     }
+    saveCustomTurnConfig({
+      turnUrl: turnUrl.trim(),
+      turnUsername: turnUsername.trim(),
+      turnCredential,
+    });
     setServerNotice(MESSAGES.hub.serverSavedNotice);
     window.setTimeout(() => setServerNotice(null), 2200);
   };
 
   const handleResetGateway = () => {
     setWsGatewayUrl('');
+    setTurnUrl('');
+    setTurnUsername('');
+    setTurnCredential('');
     try {
       localStorage.removeItem(CUSTOM_GATEWAY_KEY);
     } catch {
       // Ignore storage errors
     }
+    saveCustomTurnConfig({ turnUrl: '', turnUsername: '', turnCredential: '' });
     setServerNotice(MESSAGES.hub.serverSavedNotice);
     window.setTimeout(() => setServerNotice(null), 2200);
+  };
+
+  const handleCopyDeviceId = () => {
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard
+        .writeText(clientDeviceId)
+        .then(() => {
+          setCopiedDeviceId(true);
+          window.setTimeout(() => setCopiedDeviceId(false), 1800);
+        })
+        .catch(() => {
+          window.prompt(MESSAGES.hub.clientDeviceIdLabel, clientDeviceId);
+        });
+    } else {
+      window.prompt(MESSAGES.hub.clientDeviceIdLabel, clientDeviceId);
+    }
+  };
+
+  const handleWakeHost = async (host: SavedHost) => {
+    if (wolBusyId) return;
+    setWolBusyId(host.remoteId);
+    const res = await triggerWakeOnLan(
+      wsGatewayUrl.trim() || host.server?.wsGatewayUrl || '',
+      host.remoteId,
+      host.macAddresses
+    );
+    setWolBusyId(null);
+    if (res.ok) {
+      showWolToast(MESSAGES.hub.wolSentToast, false);
+    } else {
+      showWolToast(MESSAGES.hub.wolFailedToast, true);
+    }
   };
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -125,6 +196,9 @@ export const ConnectionHub: React.FC<ConnectionHubProps> = ({
         ...DEFAULT_SERVER_CONFIG,
         ...host.server,
         wsGatewayUrl: wsGatewayUrl.trim() || host.server?.wsGatewayUrl || '',
+        turnUrl: turnUrl.trim() || host.server?.turnUrl || '',
+        turnUsername: turnUsername.trim() || host.server?.turnUsername || '',
+        turnCredential: turnCredential || host.server?.turnCredential || '',
       },
       demoMode: false,
     });
@@ -199,6 +273,7 @@ export const ConnectionHub: React.FC<ConnectionHubProps> = ({
                 {showPassword ? <EyeOff size={18} /> : <Eye size={18} />}
               </button>
             </div>
+            <div className="field-hint">{MESSAGES.hub.requestApprovalHint}</div>
           </div>
 
           <div className="form-options">
@@ -241,6 +316,69 @@ export const ConnectionHub: React.FC<ConnectionHubProps> = ({
                 />
               </div>
 
+              <div className="field">
+                <label className="field-label" htmlFor="turn-url">
+                  {MESSAGES.hub.turnUrlLabel}
+                </label>
+                <input
+                  id="turn-url"
+                  type="text"
+                  autoComplete="off"
+                  className="field-input compact"
+                  placeholder={MESSAGES.hub.turnUrlPlaceholder}
+                  value={turnUrl}
+                  onChange={(e) => setTurnUrl(e.target.value)}
+                />
+              </div>
+
+              <div className="field-grid-2">
+                <div className="field">
+                  <label className="field-label" htmlFor="turn-user">
+                    {MESSAGES.hub.turnUserLabel}
+                  </label>
+                  <input
+                    id="turn-user"
+                    type="text"
+                    autoComplete="off"
+                    className="field-input compact"
+                    placeholder={MESSAGES.hub.turnUserPlaceholder}
+                    value={turnUsername}
+                    onChange={(e) => setTurnUsername(e.target.value)}
+                  />
+                </div>
+                <div className="field">
+                  <label className="field-label" htmlFor="turn-pass">
+                    {MESSAGES.hub.turnPassLabel}
+                  </label>
+                  <input
+                    id="turn-pass"
+                    type="password"
+                    autoComplete="off"
+                    className="field-input compact"
+                    placeholder={MESSAGES.hub.turnPassPlaceholder}
+                    value={turnCredential}
+                    onChange={(e) => setTurnCredential(e.target.value)}
+                  />
+                </div>
+              </div>
+
+              {/* Read-only Client Device ID for Host Whitelist */}
+              <div className="field">
+                <span className="field-label">{MESSAGES.hub.clientDeviceIdLabel}</span>
+                <div className="hub-device-id-row">
+                  <code className="hub-device-id-code">{clientDeviceId}</code>
+                  <button
+                    type="button"
+                    className="hub-device-id-copy"
+                    onClick={handleCopyDeviceId}
+                    title={MESSAGES.hub.clientDeviceIdLabel}
+                    aria-label={MESSAGES.hub.clientDeviceIdLabel}
+                  >
+                    {copiedDeviceId ? <Check size={14} /> : <Copy size={14} />}
+                  </button>
+                </div>
+              </div>
+
               <div className="server-panel-actions">
                 <button
                   type="button"
@@ -277,6 +415,14 @@ export const ConnectionHub: React.FC<ConnectionHubProps> = ({
         {savedHosts.length > 0 && (
           <section className="saved-section">
             <div className="saved-heading">{MESSAGES.hub.savedHostsTitle}</div>
+            {wolToast && (
+              <div
+                className={wolToast.isError ? 'error-banner' : 'wol-notice-banner'}
+                role="status"
+              >
+                {wolToast.text}
+              </div>
+            )}
             <div className="saved-list">
               {savedHosts.map((host) => (
                 <div key={host.id} className="saved-row">
@@ -299,15 +445,30 @@ export const ConnectionHub: React.FC<ConnectionHubProps> = ({
                     </div>
                   </div>
 
-                  <button
-                    type="button"
-                    className="saved-delete"
-                    aria-label={MESSAGES.hub.deleteHostButton}
-                    title={MESSAGES.hub.deleteHostButton}
-                    onClick={() => onDeleteHost(host.remoteId)}
-                  >
-                    <Trash2 size={15} />
-                  </button>
+                  <div className="saved-row-actions">
+                    {host.macAddresses && host.macAddresses.length > 0 && (
+                      <button
+                        type="button"
+                        className="wol-btn"
+                        disabled={wolBusyId === host.remoteId}
+                        aria-label={MESSAGES.hub.wakeOnLanButton}
+                        title={MESSAGES.hub.wakeOnLanButton}
+                        onClick={() => void handleWakeHost(host)}
+                      >
+                        <Power size={15} />
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      className="saved-delete"
+                      aria-label={MESSAGES.hub.deleteHostButton}
+                      title={MESSAGES.hub.deleteHostButton}
+                      onClick={() => onDeleteHost(host.remoteId)}
+                    >
+                      <Trash2 size={15} />
+                    </button>
+                  </div>
                 </div>
               ))}
             </div>

@@ -10,6 +10,7 @@ export type ConnectionPhase =
   | 'idle'
   | 'resolving'
   | 'authenticating'
+  | 'waiting_approval'
   | 'connected'
   | 'reconnecting'
   | 'error';
@@ -31,6 +32,12 @@ export interface ServerConfig {
    * wss://{idServer}:21118/ws/id.
    */
   wsGatewayUrl: string;
+  /** Optional custom TURN server URL (e.g. turn:turn.example.com:3478) */
+  turnUrl?: string;
+  /** Optional custom TURN username */
+  turnUsername?: string;
+  /** Optional custom TURN credential */
+  turnCredential?: string;
 }
 
 export interface ConnectionParams {
@@ -51,6 +58,8 @@ export interface SavedHost {
   rememberPassword: boolean;
   server: ServerConfig;
   lastConnectedAt: number;
+  /** Cached host MAC addresses for Wake-on-LAN */
+  macAddresses?: string[];
 }
 
 export interface MouseInputPacket {
@@ -90,6 +99,49 @@ export interface RemoteSessionStats {
   displayCount?: number;
   decoderMode?: string;
   hostVersion?: string;
+  qualityPreset?: QualityPreset;
+  audioEnabled?: boolean;
+  audioAvailable?: boolean;
+  e2eFingerprint?: string;
+  turnConfigured?: boolean;
+  isRelay?: boolean;
+}
+
+export interface RemoteFileEntry {
+  name: string;
+  path: string;
+  isDir: boolean;
+  size: number;
+  modifiedAt?: number;
+}
+
+export interface RemoteFileRoot {
+  label: string;
+  path: string;
+}
+
+export interface FileListResult {
+  path: string;
+  parentPath?: string;
+  roots: RemoteFileRoot[];
+  entries: RemoteFileEntry[];
+}
+
+export interface FileTransferProgress {
+  transferId: string;
+  direction: 'upload' | 'download';
+  name: string;
+  size: number;
+  transferred: number;
+  status: 'active' | 'done' | 'error' | 'cancelled';
+}
+
+export type RemoteSystemAction = 'cad' | 'lock' | 'sleep' | 'restart';
+
+export interface ClipboardPayload {
+  kind: 'text' | 'image' | 'empty';
+  text?: string;
+  imageBase64?: string;
 }
 
 export interface KeyDefinition {

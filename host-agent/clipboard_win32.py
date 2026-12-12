@@ -4,13 +4,18 @@ Explicitly configures 64-bit pointer/handle argtypes and restypes so handles are
 never truncated on 64-bit Windows.
 """
 
+import base64
 import ctypes
 from ctypes import wintypes
+import io
 import time
+
+from PIL import Image, ImageGrab
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
+CF_DIB = 8
 CF_UNICODETEXT = 13
 GMEM_MOVEABLE = 0x0002
 
@@ -112,6 +117,87 @@ def set_clipboard_text(text: str) -> bool:
     try:
         user32.EmptyClipboard()
         if not user32.SetClipboardData(CF_UNICODETEXT, h_mem):
+            kernel32.GlobalFree(h_mem)
+            return False
+        # Ownership of h_mem transfers to Windows upon successful SetClipboardData.
+        return True
+    except Exception:
+        kernel32.GlobalFree(h_mem)
+        return False
+    finally:
+        user32.CloseClipboard()
+
+
+def get_clipboard_image_png_b64(max_bytes: int = 2_500_000) -> str:
+    """Read image from Windows clipboard via PIL.ImageGrab and return base64-encoded PNG (or '')."""
+    try:
+        grabbed = ImageGrab.grabclipboard()
+        if not isinstance(grabbed, Image.Image):
+            return ""
+        img = grabbed.convert("RGBA") if grabbed.mode in ("P", "LA", "RGBA") else grabbed.convert("RGB")
+        max_dim = 1920
+        if img.width > max_dim or img.height > max_dim:
+            img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+
+        buf = io.BytesIO()
+        img.save(buf, format="PNG", optimize=True)
+        raw_png = buf.getvalue()
+
+        # If still over max_bytes, downscale once more gracefully
+        if len(raw_png) > max_bytes:
+            img.thumbnail((1280, 1280), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            img.save(buf, format="PNG", optimize=True)
+            raw_png = buf.getvalue()
+
+        if not raw_png or len(raw_png) > max_bytes:
+            return ""
+        return base64.b64encode(raw_png).decode("ascii")
+    except Exception:
+        return ""
+
+
+def set_clipboard_image_png_b64(b64_data: str) -> bool:
+    """Decode base64 PNG/image data and write CF_DIB bitmap to Windows clipboard (Win64-safe)."""
+    raw_str = str(b64_data or "").strip()
+    if not raw_str:
+        return False
+    if "," in raw_str and raw_str.lower().startswith("data:"):
+        raw_str = raw_str.split(",", 1)[1]
+    try:
+        img_bytes = base64.b64decode(raw_str)
+        with Image.open(io.BytesIO(img_bytes)) as img:
+            rgb = img.convert("RGB")
+            bmp_buf = io.BytesIO()
+            rgb.save(bmp_buf, format="BMP")
+            bmp_raw = bmp_buf.getvalue()
+        if len(bmp_raw) <= 14:
+            return False
+        dib_bytes = bmp_raw[14:]
+    except Exception:
+        return False
+
+    h_mem = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(dib_bytes))
+    if not h_mem:
+        return False
+
+    ptr = kernel32.GlobalLock(h_mem)
+    if not ptr:
+        kernel32.GlobalFree(h_mem)
+        return False
+
+    try:
+        ctypes.memmove(ptr, dib_bytes, len(dib_bytes))
+    finally:
+        kernel32.GlobalUnlock(h_mem)
+
+    if not _open_clipboard_with_retry():
+        kernel32.GlobalFree(h_mem)
+        return False
+
+    try:
+        user32.EmptyClipboard()
+        if not user32.SetClipboardData(CF_DIB, h_mem):
             kernel32.GlobalFree(h_mem)
             return False
         # Ownership of h_mem transfers to Windows upon successful SetClipboardData.

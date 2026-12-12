@@ -1,6 +1,6 @@
 /**
  * Centralized ISO/IEC 25010 & ISO 9241-110 Compliant Microcopy Module
- * TouchDesk Web Client v1.2.0
+ * TouchDesk Web Client v1.2.1
  *
  * Standards enforced:
  * - Self-Descriptiveness: Consistent formal technical Thai/English vocabulary; verb-led action buttons.
@@ -8,10 +8,10 @@
  * - Consistency: Formal, concise, neutral register; zero informal particles and zero exclamation marks.
  */
 
-export const APP_VERSION = '1.2.0' as const;
+export const APP_VERSION = '1.2.1' as const;
 
 export const HOST_DOWNLOAD_URL =
-  'https://github.com/kaolatex/rustdesk-web-touch/releases/download/v1.2.0/TouchDesk-Host-v1.2.0-Win64.exe' as const;
+  'https://github.com/kaolatex/rustdesk-web-touch/releases/download/v1.2.1/TouchDesk-Host-v1.2.1-Win64.exe' as const;
 
 export const SANDBOX_PATH = '/sandbox' as const;
 
@@ -65,6 +65,18 @@ export const MESSAGES = {
     resetServerSettingsButton: 'คืนค่าเริ่มต้นเซิร์ฟเวอร์',
     serverGatewayLabel: 'ที่อยู่เซิร์ฟเวอร์สัญญาณ (Signaling WebSocket URL)',
     serverGatewayPlaceholder: 'wss://rustdesk-touch-signal.kaov8v5.workers.dev',
+    turnUrlLabel: 'ที่อยู่เซิร์ฟเวอร์ TURN สำรอง (ไม่บังคับ)',
+    turnUrlPlaceholder: 'turn:turn.example.com:3478',
+    turnUserLabel: 'ชื่อผู้ใช้ TURN (ไม่บังคับ)',
+    turnUserPlaceholder: 'ระบุชื่อผู้ใช้สำหรับเซิร์ฟเวอร์ TURN',
+    turnPassLabel: 'รหัสผ่าน TURN (ไม่บังคับ)',
+    turnPassPlaceholder: 'ระบุรหัสผ่านสำหรับเซิร์ฟเวอร์ TURN',
+    requestApprovalHint:
+      'เว้นว่างรหัสผ่านเพื่อส่งคำขออนุมัติการเชื่อมต่อบนหน้าจอเครื่องปลายทาง',
+    wakeOnLanButton: 'ปลุกเครื่องผ่านเครือข่าย (WoL)',
+    wolSentToast: 'ส่งสัญญาณปลุกเครื่องผ่านเครือข่ายแล้ว',
+    wolFailedToast: 'ไม่สามารถส่งสัญญาณปลุกเครื่องผ่านเครือข่ายได้',
+    clientDeviceIdLabel: 'รหัสอุปกรณ์ไคลเอนต์นี้ (Client ID)',
     serverSavedNotice: 'บันทึกการตั้งค่าเซิร์ฟเวอร์เรียบร้อยแล้ว',
     savedHostsTitle: 'อุปกรณ์ที่บันทึกไว้',
     deleteHostButton: 'ลบอุปกรณ์นี้',
@@ -74,11 +86,11 @@ export const MESSAGES = {
     hostInstallSubtitle:
       'ดำเนินการตามขั้นตอนต่อไปนี้เพื่อเตรียมเครื่องปลายทางให้พร้อมรับการเชื่อมต่อ',
     hostInstallSteps: [
-      '1. ดาวน์โหลดไฟล์ TouchDesk-Host-v1.2.0-Win64.exe ลงบนเครื่อง Windows ปลายทาง',
+      '1. ดาวน์โหลดไฟล์ TouchDesk-Host-v1.2.1-Win64.exe ลงบนเครื่อง Windows ปลายทาง',
       '2. เปิดโปรแกรม TouchDesk Host เพื่อสร้างรหัสประจำเครื่องและรหัสผ่านสำหรับเชื่อมต่อ',
       '3. นำรหัสประจำเครื่องและรหัสผ่านมากรอกในแบบฟอร์มด้านบนแล้วเลือก เชื่อมต่อระยะไกล',
     ] as readonly string[],
-    downloadHostButton: 'ดาวน์โหลด TouchDesk Host v1.2.0',
+    downloadHostButton: 'ดาวน์โหลด TouchDesk Host v1.2.1',
     footerP2p: 'WebRTC P2P UDP ความหน่วงต่ำ',
     footerPlatform: 'รองรับ iPadOS และอุปกรณ์หน้าจอสัมผัส',
     footerSandboxLink: 'เครื่องมือนักพัฒนา: โหมดจำลองการควบคุม',
@@ -89,6 +101,7 @@ export const MESSAGES = {
       idle: 'เตรียมความพร้อมการเชื่อมต่อ',
       resolving: 'กำลังค้นหาเครื่องปลายทาง',
       authenticating: 'กำลังยืนยันตัวตนและจับคู่เส้นทาง P2P',
+      waiting_approval: 'กำลังรอการอนุมัติจากเครื่องปลายทาง',
       connecting: 'กำลังเชื่อมต่อระยะไกล',
       connected: 'เชื่อมต่อแล้ว',
       reconnecting: 'กำลังกู้คืนเซสชันอัตโนมัติ',
@@ -98,7 +111,11 @@ export const MESSAGES = {
       resolvingHost: (id: string): string =>
         `กำลังค้นหาเครื่องปลายทางหมายเลข ${id} ผ่านเซิร์ฟเวอร์สัญญาณ`,
       authenticatingPassword: 'กำลังตรวจสอบรหัสผ่านกับเครื่องปลายทาง',
+      waitingApproval: (seconds: number): string =>
+        `กำลังรอผู้ใช้งานที่เครื่องปลายทางกดอนุมัติการเชื่อมต่อ (เหลือเวลา ${seconds} วินาที)`,
       negotiatingP2p: 'กำลังจับคู่เส้นทางเชื่อมต่อ P2P UDP',
+      retryingRelay:
+        'กำลังเชื่อมต่อผ่านเซิร์ฟเวอร์ TURN Relay เพื่อข้ามข้อจำกัดเครือข่าย',
       reconnectingAttempt: (attempt: number, maxAttempts: number): string =>
         `กำลังพยายามกู้คืนเซสชันอัตโนมัติ (ครั้งที่ ${attempt} จาก ${maxAttempts})`,
       launchingSandbox: 'กำลังเตรียมสภาพแวดล้อมจำลองการควบคุมระยะไกล',
@@ -106,11 +123,14 @@ export const MESSAGES = {
     modal: {
       connectingTitle: 'กำลังเชื่อมต่อระยะไกล',
       authenticatingTitle: 'กำลังยืนยันตัวตนและจับคู่เส้นทาง P2P',
+      waitingApprovalTitle: 'กำลังรอการอนุมัติการเชื่อมต่อ',
       reconnectingTitle: 'กำลังกู้คืนเซสชันอัตโนมัติ',
       errorTitle: 'เกิดข้อผิดพลาดในการเชื่อมต่อ',
     },
     actions: {
       reconnect: 'เชื่อมต่อใหม่อีกครั้ง',
+      wakeHost: 'ปลุกเครื่องผ่านเครือข่าย (WoL)',
+      retryViaRelay: 'เชื่อมต่อผ่าน TURN Relay',
       returnHome: 'กลับสู่หน้าหลัก',
       disconnect: 'ตัดการเชื่อมต่อ',
     },
@@ -156,6 +176,13 @@ export const MESSAGES = {
     syncClipboard: 'ซิงก์คลิปบอร์ด',
     clipboardSend: 'ส่งคลิปบอร์ดไปยังปลายทาง',
     clipboardReceive: 'ดึงคลิปบอร์ดจากปลายทาง',
+    enableAudio: 'เปิดเสียงเครื่องปลายทาง',
+    disableAudio: 'ปิดเสียงเครื่องปลายทาง',
+    audioShort: 'เสียง',
+    openFileManager: 'จัดการและโอนย้ายไฟล์',
+    filesShort: 'ไฟล์',
+    openSecurityControls: 'ควบคุมระบบและความปลอดภัย',
+    controlsShort: 'ระบบ',
     showTelemetry: 'แสดงข้อมูลประสิทธิภาพ',
     hideTelemetry: 'ซ่อนข้อมูลประสิทธิภาพ',
     showGestureGuide: 'แสดงคู่มือท่าทางสัมผัส',
@@ -173,6 +200,12 @@ export const MESSAGES = {
     route: 'เส้นทางเชื่อมต่อ',
     decoder: 'ตัวถอดรหัสภาพ',
     display: 'จอภาพ',
+    quality: 'โปรไฟล์ภาพ',
+    audio: 'เสียงระบบ',
+    audioOn: 'เปิดเสียง',
+    audioOff: 'ปิดเสียง',
+    audioUnavailable: 'ไม่พบอุปกรณ์เสียง',
+    e2eFingerprint: 'ลายนิ้วมือ E2E (DTLS)',
     closeButton: 'ซ่อนข้อมูลประสิทธิภาพ',
     displayValue: (index: number, count: number): string =>
       `จอที่ ${index + 1} / ${count}`,
@@ -183,6 +216,7 @@ export const MESSAGES = {
     routeNatP2p: 'NAT P2P',
     routeIpv6P2p: 'IPv6 P2P',
     routeRelay: 'Relay',
+    routeTurnRelay: 'TURN Relay',
     routeSandbox: 'โหมดจำลองภายในเครื่อง',
   },
 
@@ -237,13 +271,63 @@ export const MESSAGES = {
     menuTitle: 'ซิงก์คลิปบอร์ด',
     sendButton: 'ส่งข้อความไปยังเครื่องปลายทาง',
     pullButton: 'ดึงข้อความจากเครื่องปลายทาง',
+    sendImageButton: 'ส่งรูปภาพไปยังเครื่องปลายทาง',
     sentToHost: 'ส่งข้อความคลิปบอร์ดไปยังเครื่องปลายทางแล้ว',
+    sentImageToHost: 'ส่งรูปภาพคลิปบอร์ดไปยังเครื่องปลายทางแล้ว',
     copiedFromHost: 'คัดลอกข้อความจากเครื่องปลายทางแล้ว',
+    receivedImageFromHost: 'รับรูปภาพจากคลิปบอร์ดปลายทางแล้ว',
+    downloadReceivedImage: 'บันทึกรูปภาพที่ได้รับ',
+    imagePreviewTitle: 'รูปภาพจากคลิปบอร์ดเครื่องปลายทาง',
     remoteEmpty: 'คลิปบอร์ดของเครื่องปลายทางว่างเปล่า',
     fallbackSendPrompt:
       'ระบุหรือวางข้อความที่ต้องการส่งไปยังคลิปบอร์ดของเครื่องปลายทาง',
     fallbackReceivePrompt:
       'ข้อความจากคลิปบอร์ดของเครื่องปลายทาง (เลือกทั้งหมดแล้วคัดลอก)',
+  },
+
+  files: {
+    title: 'จัดการและโอนย้ายไฟล์',
+    closeButton: 'ปิดหน้าต่างจัดการไฟล์',
+    refreshButton: 'รีเฟรชรายการไฟล์',
+    parentFolder: 'ขึ้นไปโฟลเดอร์ก่อนหน้า',
+    uploadButton: 'อัปโหลดไฟล์ไปยังปลายทาง',
+    downloadButton: 'ดาวน์โหลด',
+    emptyFolder: 'ไม่พบไฟล์หรือโฟลเดอร์ในตำแหน่งนี้',
+    loading: 'กำลังโหลดรายการไฟล์...',
+    uploading: 'กำลังอัปโหลด',
+    downloading: 'กำลังดาวน์โหลด',
+    cancelTransfer: 'ยกเลิก',
+    uploadComplete: 'อัปโหลดไฟล์ไปยังเครื่องปลายทางเรียบร้อยแล้ว',
+    downloadComplete: 'ดาวน์โหลดไฟล์เสร็จสิ้น',
+    sandboxNotice: 'โหมดจำลองไม่รองรับการเข้าถึงระบบไฟล์จริง',
+  },
+
+  controls: {
+    title: 'ควบคุมระบบและความปลอดภัย',
+    closeButton: 'ปิดหน้าต่างควบคุมระบบ',
+    qualityHeading: 'โปรไฟล์ความคมชัดและความหน่วง',
+    qualityHigh: 'คมชัดสูงสุด',
+    qualityBalanced: 'สมดุล (อัตโนมัติ)',
+    qualityLow: 'ความหน่วงต่ำสุด',
+    privacyCurtainEnable: 'เปิดโหมดซ่อนหน้าจอปลายทาง',
+    privacyCurtainDisable: 'ปิดโหมดซ่อนหน้าจอปลายทาง',
+    privacyCurtainEnabledToast: 'เปิดโหมดซ่อนหน้าจอเครื่องปลายทางแล้ว',
+    privacyCurtainDisabledToast: 'ปิดโหมดซ่อนหน้าจอเครื่องปลายทางแล้ว',
+    hostInputLockEnable: 'ล็อกเมาส์และแป้นพิมพ์ปลายทาง',
+    hostInputLockDisable: 'ปลดล็อกเมาส์และแป้นพิมพ์ปลายทาง',
+    hostInputLockedToast: 'ล็อกเมาส์และแป้นพิมพ์ของเครื่องปลายทางแล้ว',
+    hostInputUnlockedToast: 'ปลดล็อกเมาส์และแป้นพิมพ์ของเครื่องปลายทางแล้ว',
+    powerHeading: 'คำสั่งระบบเครื่องปลายทาง',
+    sendCad: 'ส่งคำสั่ง Ctrl+Alt+Del',
+    lockScreen: 'ล็อกหน้าจอ Windows',
+    sleepHost: 'สั่งพักเครื่อง',
+    restartHost: 'รีสตาร์ทเครื่อง',
+    confirmSleep:
+      'ยืนยันการสั่งพักเครื่องปลายทางหรือไม่ การเชื่อมต่อระยะไกลจะสิ้นสุดลงทันที',
+    confirmRestart:
+      'ยืนยันการรีสตาร์ทเครื่องปลายทางหรือไม่ ระบบจะปิดและเริ่มเครื่องใหม่ภายใน 5 วินาที',
+    actionSentToast: (label: string): string =>
+      `ส่งคำสั่ง ${label} ไปยังเครื่องปลายทางแล้ว`,
   },
 
   sandbox: {
@@ -257,7 +341,7 @@ export const MESSAGES = {
     securitySubtitle:
       'คลิกตำแหน่งใดก็ได้หรือกดปุ่ม Esc เพื่อกลับสู่เดสก์ท็อปจำลอง',
     instructions: [
-      'โหมดจำลองการควบคุมระยะไกล TouchDesk v1.2.0',
+      'โหมดจำลองการควบคุมระยะไกล TouchDesk v1.2.1',
       '--------------------------------------------------',
       'ใช้สำหรับตรวจสอบท่าทางสัมผัสและแป้นพิมพ์ก่อนเชื่อมต่อจริง:',
       '• ลาก 1 นิ้ว: เลื่อนตำแหน่งตัวชี้เมาส์ในโหมดแทร็กแพด',
@@ -322,6 +406,46 @@ export const MESSAGES = {
       'ไม่สามารถยืนยันตัวตนกับเครื่องปลายทางได้',
       'ข้อมูลการเชื่อมต่ออาจไม่ถูกต้องหรือเซสชันหมดอายุระหว่างการยืนยันตัวตน',
       'กรุณาตรวจสอบรหัสประจำเครื่องและรหัสผ่านแล้วเลือก เชื่อมต่อใหม่อีกครั้ง'
+    ),
+    approvalRejected: formatIsoError(
+      'คำขอเชื่อมต่อระยะไกลถูกปฏิเสธโดยเครื่องปลายทาง',
+      'ผู้ใช้งานที่หน้าเครื่องปลายทางเลือกไม่อนุมัติการเชื่อมต่อครั้งนี้',
+      'กรุณาประสานงานกับผู้ใช้งานที่เครื่องปลายทางหรือกรอกรหัสผ่านสำหรับเชื่อมต่อแล้วลองใหม่อีกครั้ง'
+    ),
+    approvalTimeout: formatIsoError(
+      'คำขอเชื่อมต่อระยะไกลหมดเวลารอการอนุมัติ',
+      'ไม่มีการตอบรับคำขออนุมัติบนหน้าจอเครื่องปลายทางภายใน 30 วินาที',
+      'กรุณาลองส่งคำขอใหม่อีกครั้งหรือระบุรหัสผ่านถาวรเพื่อเชื่อมต่อแบบอัตโนมัติ'
+    ),
+    rateLimited: formatIsoError(
+      'การเชื่อมต่อถูกระงับชั่วคราวเนื่องจากยืนยันตัวตนไม่สำเร็จหลายครั้ง',
+      'มีการกรอกรหัสผ่านไม่ถูกต้องครบ 5 ครั้งภายในระยะเวลา 60 วินาที',
+      'กรุณารอ 30 วินาทีและตรวจสอบรหัสผ่านที่ถูกต้องบนเครื่องปลายทางก่อนเชื่อมต่อใหม่อีกครั้ง'
+    ),
+    whitelistBlocked: formatIsoError(
+      'ไม่สามารถเชื่อมต่อกับเครื่องปลายทางได้เนื่องจากอุปกรณ์ไม่อยู่ในรายการที่อนุญาต',
+      'เครื่องปลายทางเปิดใช้งานระบบจำกัดสิทธิ์อุปกรณ์ (Whitelist) และยังไม่ได้เพิ่มรหัสอุปกรณ์ไคลเอนต์นี้',
+      'กรุณาคัดลอกรหัสอุปกรณ์ไคลเอนต์จากหน้าหลักไปเพิ่มในรายการ Whitelist บนโปรแกรม TouchDesk Host แล้วลองใหม่อีกครั้ง'
+    ),
+    wolFailed: formatIsoError(
+      'ไม่สามารถส่งสัญญาณปลุกเครื่องผ่านเครือข่าย (WoL) ได้',
+      'อาจไม่พบเครื่องเครือข่ายภายใน (LAN Peer) ที่ออนไลน์อยู่หรือเครื่องปลายทางยังไม่ได้ลงทะเบียนที่อยู่ MAC',
+      'กรุณาตรวจสอบว่ามีเครื่อง TouchDesk Host ออนไลน์อยู่ในเครือข่ายเดียวกันและเปิดใช้งาน Wake-on-LAN ใน BIOS แล้วลองใหม่อีกครั้ง'
+    ),
+    fileTransferFailed: formatIsoError(
+      'การโอนย้ายไฟล์กับเครื่องปลายทางไม่สำเร็จ',
+      'ไฟล์อาจไม่มีสิทธิ์การเข้าถึง ชื่อเส้นทางไม่ถูกต้อง หรือช่องทางข้อมูลขาดการเชื่อมต่อระหว่างโอนย้าย',
+      'กรุณาตรวจสอบสิทธิ์ของโฟลเดอร์ปลายทางและสถานะการเชื่อมต่อแล้วเริ่มการโอนย้ายใหม่อีกครั้ง'
+    ),
+    audioBlocked: formatIsoError(
+      'ไม่สามารถเปิดเล่นเสียงจากเครื่องปลายทางได้โดยอัตโนมัติ',
+      'เบราว์เซอร์จำกัดการเล่นเสียงอัตโนมัติหรือเครื่องปลายทางไม่พบอุปกรณ์เสียงระบบ (WASAPI Loopback)',
+      'กรุณาแตะปุ่มเปิดเสียงเครื่องปลายทางอีกครั้งและตรวจสอบอุปกรณ์เสียงบนเครื่องเป้าหมาย'
+    ),
+    privacyCurtainFailed: formatIsoError(
+      'ไม่สามารถเปิดใช้งานโหมดซ่อนหน้าจอเครื่องปลายทางได้',
+      'ระบบปฏิบัติการ Windows บนเครื่องปลายทางอาจไม่รองรับโหมดซ่อนหน้าจอหรือโปรแกรมขาดสิทธิ์การแสดงผล',
+      'กรุณาตรวจสอบว่าเครื่องปลายทางใช้ Windows 10 เวอร์ชัน 2004 ขึ้นไปและเรียกใช้งาน TouchDesk Host ด้วยสิทธิ์ที่เหมาะสม'
     ),
   },
 } as const;

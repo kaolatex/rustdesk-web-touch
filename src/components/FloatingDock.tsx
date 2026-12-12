@@ -16,7 +16,12 @@ import {
   Clipboard,
   Upload,
   Download,
+  Image as ImageIcon,
   MonitorSmartphone,
+  Volume2,
+  VolumeX,
+  FolderOpen,
+  Shield,
 } from 'lucide-react';
 import type { FitMode, MouseMode, ResolutionMode } from '../types/rustdesk';
 import { MESSAGES } from '../i18n/messages';
@@ -28,6 +33,9 @@ interface FloatingDockProps {
   nativeKeyboardActive: boolean;
   virtualKeyboardOpen: boolean;
   telemetryOpen: boolean;
+  audioEnabled: boolean;
+  fileManagerOpen: boolean;
+  securityControlsOpen: boolean;
   viewportHeight: number;
   viewportOffsetTop: number;
   displayIndex?: number;
@@ -40,8 +48,12 @@ interface FloatingDockProps {
   onCycleFitMode: () => void;
   onCycleResolution: () => void;
   onToggleTelemetry: () => void;
+  onToggleAudio: () => void;
+  onToggleFileManager: () => void;
+  onToggleSecurityControls: () => void;
   onSwitchDisplay?: () => void;
   onSendClipboard: () => void;
+  onSendClipboardImage: () => void;
   onReceiveClipboard: () => void;
   onPreserveKeyboard?: () => void;
   onDisconnect: () => void;
@@ -54,6 +66,9 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
   nativeKeyboardActive,
   virtualKeyboardOpen,
   telemetryOpen,
+  audioEnabled,
+  fileManagerOpen,
+  securityControlsOpen,
   viewportHeight,
   viewportOffsetTop,
   displayIndex = 0,
@@ -66,8 +81,12 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
   onCycleFitMode,
   onCycleResolution,
   onToggleTelemetry,
+  onToggleAudio,
+  onToggleFileManager,
+  onToggleSecurityControls,
   onSwitchDisplay,
   onSendClipboard,
+  onSendClipboardImage,
   onReceiveClipboard,
   onPreserveKeyboard,
   onDisconnect,
@@ -123,6 +142,14 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
     return () => window.cancelAnimationFrame(raf);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [collapsed, viewportHeight, displayCount]);
+
+  // Close local popovers when external modals open
+  useEffect(() => {
+    if (securityControlsOpen || fileManagerOpen) {
+      setShowClipboard(false);
+      setShowGuide(false);
+    }
+  }, [securityControlsOpen, fileManagerOpen]);
 
   const clampPosition = (x: number, y: number) => {
     const { minY, maxY, maxX } = getBounds();
@@ -370,6 +397,47 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
             <span>{fitLabel}</span>
           </button>
 
+          {/* System Audio Toggle */}
+          <button
+            type="button"
+            className={`dock-btn ${audioEnabled ? 'active' : ''}`}
+            onMouseDown={keepFocus}
+            onClick={onToggleAudio}
+            title={audioEnabled ? MESSAGES.dock.disableAudio : MESSAGES.dock.enableAudio}
+            aria-label={
+              audioEnabled ? MESSAGES.dock.disableAudio : MESSAGES.dock.enableAudio
+            }
+          >
+            {audioEnabled ? <Volume2 size={15} /> : <VolumeX size={15} />}
+            <span>{MESSAGES.dock.audioShort}</span>
+          </button>
+
+          {/* File Transfer Manager */}
+          <button
+            type="button"
+            className={`dock-btn ${fileManagerOpen ? 'active' : ''}`}
+            onMouseDown={keepFocus}
+            onClick={onToggleFileManager}
+            title={MESSAGES.dock.openFileManager}
+            aria-label={MESSAGES.dock.openFileManager}
+          >
+            <FolderOpen size={15} />
+            <span>{MESSAGES.dock.filesShort}</span>
+          </button>
+
+          {/* Security & System Controls Popover */}
+          <button
+            type="button"
+            className={`dock-btn ${securityControlsOpen ? 'active' : ''}`}
+            onMouseDown={keepFocus}
+            onClick={onToggleSecurityControls}
+            title={MESSAGES.dock.openSecurityControls}
+            aria-label={MESSAGES.dock.openSecurityControls}
+          >
+            <Shield size={15} />
+            <span>{MESSAGES.dock.controlsShort}</span>
+          </button>
+
           {/* Clipboard Sync Popover Trigger */}
           <button
             type="button"
@@ -457,7 +525,7 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
         </div>
       )}
 
-      {/* Clipboard Sync Popover */}
+      {/* Clipboard Sync Popover (Text + PNG Image) */}
       {showClipboard && !collapsed && (
         <div
           className="clipboard-popover"
@@ -491,6 +559,18 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
             >
               <Upload size={14} />
               <span>{MESSAGES.clipboard.sendButton}</span>
+            </button>
+            <button
+              type="button"
+              className="clipboard-action-btn"
+              onMouseDown={keepFocus}
+              onClick={() => {
+                setShowClipboard(false);
+                onSendClipboardImage();
+              }}
+            >
+              <ImageIcon size={14} />
+              <span>{MESSAGES.clipboard.sendImageButton}</span>
             </button>
             <button
               type="button"

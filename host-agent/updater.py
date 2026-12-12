@@ -132,10 +132,20 @@ def download_and_apply_update(download_url: str, target_version: str) -> tuple[b
         except Exception:
             svc_resolved = SERVICE_INSTALLED_EXE
 
-        if SERVICE_INSTALLED_EXE.exists() and svc_resolved != current_exe:
+        if svc_resolved != current_exe:
             service_sync_lines = [
-                f'copy /Y "{temp_exe}" "{SERVICE_INSTALLED_EXE}" >nul 2>&1',
-                "sc start TouchDeskService >nul 2>&1",
+                f'if exist "{SERVICE_INSTALLED_EXE}" (',
+                "  set /a svctries=0",
+                "  :retry_svc_copy",
+                "  set /a svctries+=1",
+                f'  copy /Y "{temp_exe}" "{SERVICE_INSTALLED_EXE}" >nul 2>&1',
+                "  if errorlevel 1 (",
+                "    if %svctries% lss 10 (",
+                "      ping 127.0.0.1 -n 2 >nul",
+                "      goto retry_svc_copy",
+                "    )",
+                "  )",
+                ")",
             ]
 
         lines = [
@@ -143,6 +153,8 @@ def download_and_apply_update(download_url: str, target_version: str) -> tuple[b
             "ping 127.0.0.1 -n 3 >nul",
             "sc stop TouchDeskService >nul 2>&1",
             f"taskkill /PID {os.getpid()} /F >nul 2>&1",
+            'taskkill /IM "TouchDesk-Host.exe" /F >nul 2>&1',
+            f'taskkill /IM "{current_exe.name}" /F >nul 2>&1',
             "ping 127.0.0.1 -n 2 >nul",
             "set /a tries=0",
             ":retry_copy",
@@ -155,8 +167,11 @@ def download_and_apply_update(download_url: str, target_version: str) -> tuple[b
             "  )",
             ")",
             *service_sync_lines,
+            "sc query TouchDeskService >nul 2>&1",
+            "if not errorlevel 1 sc start TouchDeskService >nul 2>&1",
             f'start "" "{current_exe}"',
             f'del /f /q "{temp_exe}" >nul 2>&1',
+            f'del /f /q "{temp_dir}\\TouchDesk-Host-Update-*.exe" >nul 2>&1',
             '(goto) 2>nul & del /f /q "%~f0"',
         ]
         bat_path.write_bytes(("\r\n".join(lines) + "\r\n").encode("mbcs", errors="replace"))
