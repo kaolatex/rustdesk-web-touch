@@ -150,6 +150,11 @@ def download_and_apply_update(download_url: str, target_version: str) -> tuple[b
 
         lines = [
             "@echo off",
+            "set _PYI_PARENT_PROCESS_LEVEL=",
+            "set _PYI_ARCHIVE_FILE=",
+            "set _PYI_APPLICATION_HOME_DIR=",
+            "set _MEIPASS=",
+            "set _MEIPASS2=",
             "ping 127.0.0.1 -n 3 >nul",
             "sc stop TouchDeskService >nul 2>&1",
             f"taskkill /PID {os.getpid()} /F >nul 2>&1",
@@ -169,6 +174,11 @@ def download_and_apply_update(download_url: str, target_version: str) -> tuple[b
             *service_sync_lines,
             "sc query TouchDeskService >nul 2>&1",
             "if not errorlevel 1 sc start TouchDeskService >nul 2>&1",
+            "set _PYI_PARENT_PROCESS_LEVEL=",
+            "set _PYI_ARCHIVE_FILE=",
+            "set _PYI_APPLICATION_HOME_DIR=",
+            "set _MEIPASS=",
+            "set _MEIPASS2=",
             f'start "" "{current_exe}"',
             f'del /f /q "{temp_exe}" >nul 2>&1',
             f'del /f /q "{temp_dir}\\TouchDesk-Host-Update-*.exe" >nul 2>&1',
@@ -176,12 +186,24 @@ def download_and_apply_update(download_url: str, target_version: str) -> tuple[b
         ]
         bat_path.write_bytes(("\r\n".join(lines) + "\r\n").encode("mbcs", errors="replace"))
 
+        clean_env = os.environ.copy()
+        for pyi_var in (
+            "_PYI_PARENT_PROCESS_LEVEL",
+            "_PYI_ARCHIVE_FILE",
+            "_PYI_APPLICATION_HOME_DIR",
+            "_MEIPASS",
+            "_MEIPASS2",
+        ):
+            clean_env.pop(pyi_var, None)
+
         creation_flags = (
             getattr(subprocess, "CREATE_NO_WINDOW", 0)
             | getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         )
         subprocess.Popen(
             ["cmd.exe", "/c", str(bat_path)],
+            env=clean_env,
             creationflags=creation_flags,
             close_fds=True,
         )

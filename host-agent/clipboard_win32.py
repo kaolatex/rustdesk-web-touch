@@ -209,10 +209,18 @@ def set_clipboard_image_png_b64(b64_data: str) -> bool:
         user32.CloseClipboard()
 
 
-def set_prevent_sleep(active: bool) -> None:
-    """Keep host awake while a remote client is connected; restore normal sleep when idle."""
+def set_prevent_sleep(active: bool, display_required: bool = True) -> None:
+    """
+    Prevent Windows from entering Standby/Sleep while TouchDesk Host is active.
+    - active=True, display_required=True: active remote session (keeps system + display awake for DXGI)
+    - active=True, display_required=False: always-on host standby (keeps CPU/network awake; monitor may turn off)
+    - active=False: restore normal Windows power management on clean exit
+    """
     try:
-        flags = (ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED) if active else ES_CONTINUOUS
+        if active:
+            flags = ES_CONTINUOUS | ES_SYSTEM_REQUIRED | (ES_DISPLAY_REQUIRED if display_required else 0)
+        else:
+            flags = ES_CONTINUOUS
         kernel32.SetThreadExecutionState(flags)
     except Exception:
         pass

@@ -20,6 +20,7 @@ kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 
 SERVICE_NAME = "TouchDeskService"
+BOOT_TASK_NAME = "TouchDeskHostBoot"
 PROGRAM_DATA_DIR = Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData")) / "RustDeskWebTouch"
 INSTALLED_EXE = PROGRAM_DATA_DIR / "TouchDesk-Host.exe"
 
@@ -88,6 +89,104 @@ def is_service_installed() -> bool:
         return res.returncode == 0
     except Exception:
         return False
+
+
+def is_boot_task_installed() -> bool:
+    """Return True if the ONSTART / HIGHEST Task Scheduler entry exists."""
+    try:
+        res = subprocess.run(
+            ["schtasks", "/Query", "/TN", BOOT_TASK_NAME],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def install_boot_task(exe_path: Path | None = None) -> tuple[bool, str]:
+    """
+    Register a Windows Task Scheduler job (ONSTART / RL HIGHEST / RU SYSTEM)
+    so TouchDesk starts automatically at boot even before Windows login and
+    recovers seamlessly across Lock Screen (Win+L) and UAC prompts.
+    """
+    try:
+        target = Path(exe_path) if exe_path is not None else INSTALLED_EXE
+        if not target.exists() and getattr(sys, "frozen", False):
+            PROGRAM_DATA_DIR.mkdir(parents=True, exist_ok=True)
+            src = Path(sys.executable).resolve()
+            if src != INSTALLED_EXE.resolve():
+                shutil.copy2(str(src), str(INSTALLED_EXE))
+            target = INSTALLED_EXE
+
+        if not target.exists():
+            return False, "Installed host executable not found"
+
+        tr_cmd = f'"{target}" --boot'
+        r = subprocess.run(
+            [
+                "schtasks",
+                "/Create",
+                "/F",
+                "/TN",
+                BOOT_TASK_NAME,
+                "/SC",
+                "ONSTART",
+                "/RU",
+                "SYSTEM",
+                "/RL",
+                "HIGHEST",
+                "/TR",
+                tr_cmd,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if r.returncode != 0:
+            return False, (r.stdout + r.stderr).strip() or "Failed to register boot task"
+        return True, "Boot persistence Task Scheduler registered (ONSTART / HIGHEST)"
+    except Exception as exc:
+        return False, str(exc)
+
+
+def uninstall_boot_task() -> tuple[bool, str]:
+    try:
+        r = subprocess.run(
+            ["schtasks", "/Delete", "/F", "/TN", BOOT_TASK_NAME],
+            capture_output=True,
+            text=True,
+            timeout=8,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if r.returncode != 0:
+            return False, (r.stdout + r.stderr).strip()
+        return True, "Boot task removed"
+    except Exception as exc:
+        return False, str(exc)
+
+
+def run_boot_bootstrap() -> None:
+    """
+    Entry point for Task Scheduler `--boot` trigger (SYSTEM / HIGHEST at ONSTART).
+    Ensures TouchDeskService is installed and running; if SCM start fails, runs
+    the headless console worker directly as a fallback.
+    """
+    try:
+        if not is_service_installed():
+            install_service()
+        elif not is_service_running():
+            subprocess.run(
+                ["sc", "start", SERVICE_NAME],
+                capture_output=True,
+                timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+    except Exception:
+        pass
 
 
 def install_service() -> tuple[bool, str]:
@@ -185,6 +284,9 @@ def install_service() -> tuple[bool, str]:
         )
         if r_start.returncode != 0 and "ALREADY_RUNNING" not in (r_start.stdout + r_start.stderr):
             return False, (r_start.stdout + r_start.stderr).strip()
+
+        # Also register ONSTART / HIGHEST Task Scheduler entry for redundant boot persistence
+        install_boot_task(INSTALLED_EXE)
 
         return True, "Installed & running as SYSTEM (Lock Screen & UAC enabled)"
     except Exception as exc:

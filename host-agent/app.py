@@ -82,9 +82,12 @@ from updater import check_for_update, download_and_apply_update
 from win_service import (
     INSTALLED_EXE,
     PROGRAM_DATA_DIR,
+    install_boot_task,
     install_service,
+    is_boot_task_installed,
     is_service_running,
     run_as_windows_service,
+    run_boot_bootstrap,
     switch_to_input_desktop,
 )
 
@@ -1022,7 +1025,7 @@ class DirectAnnexBStreamer:
             elapsed = time.perf_counter() - t0
             is_idle = (time.perf_counter() - self.track._last_activity) > 0.35
             pace = interval * (1.25 if self._congestion_scale < 0.8 else 1.0)
-            wait = 0.045 if (res is None and is_idle) else max(0.004, pace - elapsed)
+            wait = 0.075 if (res is None and is_idle) else max(0.004, pace - elapsed)
             await asyncio.sleep(wait)
 
 
@@ -1105,6 +1108,7 @@ class HostEngine:
         self.security = SecurityManager()
         self.privacy_curtain = PrivacyCurtainManager()
         self._dynamic_ice_raw: list[dict[str, Any]] = []
+        self._dynamic_ice_fetched_at: float = 0.0
         self._room_auth_nonce: str = ""
         self._local_macs: list[str] = []
         self._broadcast_ip: str = "255.255.255.255"
@@ -1175,7 +1179,8 @@ class HostEngine:
                     pass
 
         if not self.peers:
-            set_prevent_sleep(False)
+            # Stay awake in system-standby mode (monitor may sleep, CPU/network stay online)
+            set_prevent_sleep(True, display_required=False)
 
     def _run_thread(self):
         self._loop = asyncio.new_event_loop()
@@ -1185,7 +1190,7 @@ class HostEngine:
     async def _heartbeat_loop(self, ws):
         try:
             while not self._stop_flag:
-                await asyncio.sleep(20.0)
+                await asyncio.sleep(15.0)
                 if self._stop_flag:
                     break
                 await ws.send(json.dumps({"type": "ping", "ts": int(time.time() * 1000)}))
@@ -1194,10 +1199,32 @@ class HostEngine:
         except Exception:
             return
 
+    def _fetch_ice_servers_http(self) -> list[dict[str, Any]]:
+        """Fallback HTTP fetch of /api/ice so TURN credentials never expire on long-running hosts."""
+        import urllib.request
+
+        signal_url = str(self.cfg.get("signal_url") or DEFAULT_SIGNAL_URL).rstrip("/")
+        http_base = re.sub(r"^wss://", "https://", re.sub(r"^ws://", "http://", signal_url, flags=re.I), flags=re.I)
+        req = urllib.request.Request(
+            f"{http_base}/api/ice",
+            headers={"User-Agent": f"TouchDesk-Host/{APP_VERSION}"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                if isinstance(data.get("iceServers"), list):
+                    return data["iceServers"]
+        except Exception:
+            pass
+        return []
+
     async def _loop_forever(self):
         device_id = str(self.cfg["device_id"]).replace(" ", "").strip()
         signal_url = str(self.cfg.get("signal_url") or DEFAULT_SIGNAL_URL).rstrip("/")
         ws_url = f"{signal_url}/ws/room/{device_id}?role=host"
+
+        # Keep unattended Windows host awake (system required; display allowed to turn off when idle)
+        set_prevent_sleep(True, display_required=False)
 
         # Ensure shared OTP is initialized at engine startup
         get_or_create_otp()
@@ -1207,7 +1234,7 @@ class HostEngine:
             self.on_status("connecting", MESSAGES["status"]["connecting"])
             hb_task: Optional[asyncio.Task] = None
             try:
-                async with websockets.connect(ws_url, ping_interval=25, ping_timeout=15) as ws:
+                async with websockets.connect(ws_url, ping_interval=15, ping_timeout=10) as ws:
                     backoff = 1.0
                     self.on_status("ready", MESSAGES["status"]["ready"])
 
@@ -1246,9 +1273,9 @@ class HostEngine:
             except Exception:
                 if not self._stop_flag:
                     self.on_status("connecting", MESSAGES["status"]["reconnecting"])
-                    jitter = random.uniform(0.0, 0.5)
-                    await asyncio.sleep(min(10.0, backoff) + jitter)
-                    backoff = min(10.0, backoff * 2.0)
+                    jitter = random.uniform(0.0, 0.4)
+                    await asyncio.sleep(min(6.0, backoff) + jitter)
+                    backoff = min(6.0, backoff * 1.8)
             finally:
                 if hb_task is not None:
                     hb_task.cancel()
@@ -1263,6 +1290,7 @@ class HostEngine:
         if mtype == "host_registered":
             if isinstance(msg.get("iceServers"), list):
                 self._dynamic_ice_raw = msg["iceServers"]
+                self._dynamic_ice_fetched_at = time.time()
             if msg.get("authNonce"):
                 self._room_auth_nonce = str(msg["authNonce"])
             return
@@ -1360,7 +1388,17 @@ class HostEngine:
             for old_cid in list(self.peers.keys()):
                 await self._close_peer(old_cid)
 
-            ice_source = msg.get("iceServers") if isinstance(msg.get("iceServers"), list) else self._dynamic_ice_raw
+            if isinstance(msg.get("iceServers"), list) and len(msg["iceServers"]) > 0:
+                ice_source = msg["iceServers"]
+                self._dynamic_ice_raw = ice_source
+                self._dynamic_ice_fetched_at = time.time()
+            else:
+                if (not self._dynamic_ice_raw) or ((time.time() - self._dynamic_ice_fetched_at) > 43200):
+                    fresh_ice = await asyncio.to_thread(self._fetch_ice_servers_http)
+                    if fresh_ice:
+                        self._dynamic_ice_raw = fresh_ice
+                        self._dynamic_ice_fetched_at = time.time()
+                ice_source = self._dynamic_ice_raw
             rtc_config = RTCConfiguration(iceServers=_convert_ice_servers(ice_source, latest_cfg))
             pc = RTCPeerConnection(configuration=rtc_config)
             self.peers[client_id] = pc
@@ -1534,31 +1572,49 @@ class HostEngine:
                         return
 
                     if ptype == "clipboard_set":
-                        ok = set_clipboard_text(str(payload.get("text") or ""))
-                        try:
-                            channel.send(json.dumps({"type": "clipboard_ack", "kind": "text", "ok": ok}))
-                        except Exception:
-                            pass
+                        text_val = str(payload.get("text") or "")
+
+                        async def _do_clip_set_text():
+                            ok = await asyncio.to_thread(set_clipboard_text, text_val)
+                            try:
+                                if channel.readyState == "open":
+                                    channel.send(json.dumps({"type": "clipboard_ack", "kind": "text", "ok": ok}))
+                            except Exception:
+                                pass
+
+                        asyncio.create_task(_do_clip_set_text())
                         return
 
                     if ptype == "clipboard_set_image":
-                        ok = set_clipboard_image_png_b64(str(payload.get("imageBase64") or ""))
-                        try:
-                            channel.send(json.dumps({"type": "clipboard_ack", "kind": "image", "ok": ok}))
-                        except Exception:
-                            pass
+                        img_val = str(payload.get("imageBase64") or "")
+
+                        async def _do_clip_set_img():
+                            ok = await asyncio.to_thread(set_clipboard_image_png_b64, img_val)
+                            try:
+                                if channel.readyState == "open":
+                                    channel.send(json.dumps({"type": "clipboard_ack", "kind": "image", "ok": ok}))
+                            except Exception:
+                                pass
+
+                        asyncio.create_task(_do_clip_set_img())
                         return
 
                     if ptype == "clipboard_get":
-                        img_b64 = get_clipboard_image_png_b64()
-                        if img_b64:
-                            reply = {"type": "clipboard_data", "kind": "image", "imageBase64": img_b64, "text": ""}
-                        else:
-                            reply = {"type": "clipboard_data", "kind": "text", "text": get_clipboard_text()}
-                        try:
-                            channel.send(json.dumps(reply))
-                        except Exception:
-                            pass
+
+                        async def _do_clip_get():
+                            img_b64 = await asyncio.to_thread(get_clipboard_image_png_b64)
+                            if img_b64:
+                                reply = {"type": "clipboard_data", "kind": "image", "imageBase64": img_b64, "text": ""}
+                            else:
+                                txt = await asyncio.to_thread(get_clipboard_text)
+                                reply = {"type": "clipboard_data", "kind": "text", "text": txt}
+                            try:
+                                if channel.readyState == "open":
+                                    channel.send(json.dumps(reply))
+                            except Exception:
+                                pass
+
+                        asyncio.create_task(_do_clip_get())
                         return
 
                     if ptype == "set_privacy_curtain":
@@ -1602,11 +1658,16 @@ class HostEngine:
 
                     if ptype == "remote_action":
                         act = str(payload.get("action") or "")
-                        ok = execute_remote_action(act)
-                        try:
-                            channel.send(json.dumps({"type": "remote_action_ack", "action": act, "ok": ok}))
-                        except Exception:
-                            pass
+
+                        async def _do_remote_action():
+                            ok = await asyncio.to_thread(execute_remote_action, act)
+                            try:
+                                if channel.readyState == "open":
+                                    channel.send(json.dumps({"type": "remote_action_ack", "action": act, "ok": ok}))
+                            except Exception:
+                                pass
+
+                        asyncio.create_task(_do_remote_action())
                         return
 
                     video_track.mark_active()
@@ -2002,6 +2063,8 @@ class TouchDeskHostApp:
                 except Exception:
                     need_install = True
             if not need_install:
+                if not is_boot_task_installed():
+                    install_boot_task(INSTALLED_EXE)
                 return
 
             if self.engine is not None:
@@ -2576,13 +2639,15 @@ def run_smoke_test() -> int:
     import aiortc
     import PIL
 
-    assert APP_VERSION == "1.2.1", f"Expected APP_VERSION 1.2.1, got {APP_VERSION!r}"
+    assert APP_VERSION == "1.2.2", f"Expected APP_VERSION 1.2.2, got {APP_VERSION!r}"
     assert isinstance(MESSAGES, dict) and "window" in MESSAGES and "errors" in MESSAGES
     assert callable(updater.check_for_update)
     assert callable(clipboard_win32.get_clipboard_text)
     assert callable(clipboard_win32.get_clipboard_image_png_b64)
     assert callable(clipboard_win32.set_clipboard_image_png_b64)
     assert callable(win_service.switch_to_input_desktop)
+    assert callable(win_service.install_boot_task)
+    assert callable(win_service.run_boot_bootstrap)
     assert hasattr(audio_loopback, "WasapiLoopbackAudioTrack")
     assert hasattr(file_transfer, "FileTransferSession")
     assert hasattr(security_manager, "SecurityManager")
@@ -2590,7 +2655,7 @@ def run_smoke_test() -> int:
     assert hasattr(privacy_curtain, "PrivacyCurtainManager")
     assert callable(privacy_curtain.execute_remote_action)
     assert av is not None and np is not None and aiortc is not None and mss is not None and PIL is not None
-    assert messages.APP_VERSION == "1.2.1"
+    assert messages.APP_VERSION == "1.2.2"
     _emit_smoke_test_line(f"SMOKE_TEST_OK v{APP_VERSION}")
     return 0
 
@@ -2598,6 +2663,16 @@ def run_smoke_test() -> int:
 if __name__ == "__main__":
     if "--smoke-test" in sys.argv:
         sys.exit(run_smoke_test())
+
+    if "--boot" in sys.argv:
+        try:
+            run_boot_bootstrap()
+            if not is_service_running():
+                run_headless_system_worker()
+        except Exception:
+            import traceback
+            (PROGRAM_DATA_DIR / "boot_crash.log").write_text(traceback.format_exc(), encoding="utf-8")
+        sys.exit(0)
 
     if "--service" in sys.argv:
         try:

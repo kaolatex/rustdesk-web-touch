@@ -1,6 +1,6 @@
 """
 Centralized ISO/IEC 25010 & ISO 9241-110 Compliant Microcopy Module
-TouchDesk Host Agent v1.2.1
+TouchDesk Host Agent v1.2.2
 
 Standards enforced:
 - Self-Descriptiveness: Consistent formal technical Thai/English vocabulary; verb-led action buttons.
@@ -8,7 +8,7 @@ Standards enforced:
 - Consistency: Formal, concise, neutral register; zero informal particles and zero exclamation marks.
 """
 
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.2.2"
 
 
 def format_iso_error(event: str, cause: str, action: str) -> str:

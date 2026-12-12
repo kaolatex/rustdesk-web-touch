@@ -83,6 +83,7 @@ class WasapiLoopbackAudioTrack(MediaStreamTrack):
         self._pts = 0
         self._next_frame_at: Optional[float] = None
         self._available_cached: Optional[bool] = None
+        self._silence_arr = np.zeros((1, SAMPLES_PER_FRAME * TARGET_CHANNELS), dtype=np.int16)
 
     @property
     def available(self) -> bool:
@@ -224,8 +225,7 @@ class WasapiLoopbackAudioTrack(MediaStreamTrack):
         return (None, pyaudio.paContinue)
 
     def _make_silence_frame(self) -> av.AudioFrame:
-        arr = np.zeros((1, SAMPLES_PER_FRAME * TARGET_CHANNELS), dtype=np.int16)
-        frame = av.AudioFrame.from_ndarray(arr, format="s16", layout="stereo")
+        frame = av.AudioFrame.from_ndarray(self._silence_arr, format="s16", layout="stereo")
         frame.sample_rate = TARGET_SAMPLE_RATE
         return frame
 

@@ -10,7 +10,7 @@
  *   WS   /ws/room/<deviceId>?role=host|client -> Signaling room with ICE injection & heartbeat presence
  */
 
-const WORKER_VERSION = '1.2.1';
+const WORKER_VERSION = '1.2.2';
 
 const BASE_STUN_SERVERS = [
   { urls: 'stun:stun.l.google.com:19302' },
@@ -568,7 +568,21 @@ export class RoomHub {
         return;
       }
 
-      const payload = JSON.stringify({ ...data, fromClientId: meta.clientId });
+      let forwardData = { ...data, fromClientId: meta.clientId };
+      // Inject fresh TURN/STUN credentials into every auth_offer so long-running
+      // unattended hosts never suffer from 24-hour TURN token expiration.
+      if (data.type === 'auth_offer') {
+        try {
+          const { iceServers, turnConfigured } = await buildIceServers(this.env);
+          if (Array.isArray(iceServers) && iceServers.length > 0) {
+            forwardData = { ...forwardData, iceServers, turnConfigured };
+          }
+        } catch {
+          // Keep existing offer payload if TURN credential generation fails transiently
+        }
+      }
+
+      const payload = JSON.stringify(forwardData);
       for (const h of hosts) {
         try {
           h.send(payload);

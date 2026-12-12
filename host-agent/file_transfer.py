@@ -173,7 +173,12 @@ class FileTransferSession:
 
         mtype = data.get("type")
         if mtype == "file_list":
-            self._handle_list(str(data.get("path") or ""))
+            req_path = str(data.get("path") or "")
+            try:
+                loop = asyncio.get_running_loop()
+                loop.create_task(self._handle_list_async(req_path))
+            except RuntimeError:
+                self._handle_list(req_path)
         elif mtype == "file_upload_start":
             self._handle_upload_start(data)
         elif mtype == "file_upload_end":
@@ -182,6 +187,9 @@ class FileTransferSession:
             self._handle_download_request(data)
         elif mtype == "file_cancel":
             self._handle_cancel(str(data.get("transferId") or ""))
+
+    async def _handle_list_async(self, req_path: str) -> None:
+        await asyncio.to_thread(self._handle_list, req_path)
 
     def _handle_list(self, req_path: str) -> None:
         roots = _build_safe_roots()
