@@ -27,6 +27,24 @@ const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
 
 const FILE_CHUNK_SIZE = 32768;
 const FILE_BACKPRESSURE_HIGH = 262144;
+const MOBILE_MAX_DOWNLOAD_BYTES = 250 * 1024 * 1024;
+const BLOB_REVOKE_DELAY_MS = 300_000;
+
+const CLIPBOARD_IMG_CHUNK_SIZE = 24576;
+const CLIPBOARD_IMG_BACKPRESSURE_HIGH = 131072;
+const CLIPBOARD_IMG_MAX_BASE64_LEN = 8_000_000;
+
+const PONG_WATCHDOG_TIMEOUT_MS = 7000;
+const KEYFRAME_REQ_COOLDOWN_MS = 400;
+
+function isMobileOrIosBrowser(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  const isIosIpad =
+    /iPad|iPhone|iPod/i.test(ua) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  return isIosIpad || /Android|Mobile|Tablet/i.test(ua);
+}
 
 export interface ControlStateUpdate {
   privacyCurtain?: boolean;
@@ -34,6 +52,8 @@ export interface ControlStateUpdate {
   audioEnabled?: boolean;
   audioAvailable?: boolean;
   qualityPreset?: QualityPreset;
+  source?: 'audio' | 'privacy_curtain' | 'host_input_lock' | 'sync';
+  ok?: boolean;
 }
 
 export interface ClientCallbacks {
@@ -44,6 +64,7 @@ export interface ClientCallbacks {
   onUnexpectedDisconnect?: () => void;
   onHostMetadata?: (meta: { macAddresses?: string[] }) => void;
   onControlStateChange?: (state: ControlStateUpdate) => void;
+  onVideoModeChange?: (mode: 'canvas' | 'video') => void;
   onFileList?: (res: FileListResult) => void;
   onFileProgress?: (prog: FileTransferProgress) => void;
   onFileError?: (msg: string) => void;
@@ -150,11 +171,29 @@ interface DownloadBufferState {
   lastEmitAt: number;
 }
 
+interface UploadTransferState {
+  name: string;
+  size: number;
+  transferred: number;
+  cancelled: boolean;
+  failed: boolean;
+  awaitingAck: boolean;
+  resolveAck?: () => void;
+}
+
+interface IncomingClipboardImageState {
+  totalChunks: number;
+  totalLength: number;
+  chunks: string[];
+  received: number;
+  startedAt: number;
+}
+
 /**
- * Universal WebRTC P2P RustDesk Touch Client (v1.2.1 Full Parity Engine)
+ * Universal WebRTC P2P RustDesk Touch Client (v1.2.3 Hardened Runtime Engine)
  * - Uses Cloudflare Workers Durable Objects for 1-second SDP/ICE signaling + dynamic TURN credentials
- * - Streams 0ms WebCodecs H.264 Annex-B or 60 FPS WebRTC desktop video + WASAPI Opus system audio
- * - Sends Mouse, Scroll, Dual Keyboard, Rich Clipboard, File Transfer & Security Controls over DataChannels
+ * - Streams 0ms WebCodecs H.264 Annex-B (with automatic <video> fallback) + WASAPI Opus system audio
+ * - Sends Mouse, Scroll, Dual Keyboard, Chunked Rich Clipboard, File Transfer & Security Controls over DataChannels
  */
 export class RustDeskWebClient {
   private signalWs: WebSocket | null = null;
@@ -169,6 +208,10 @@ export class RustDeskWebClient {
   private configuredH = 0;
   private chunkTs = 0;
   private activeWebCodecs = false;
+  private webCodecsFallbackTriggered = false;
+  private videoDecoderErrors = 0;
+  private lastKeyframeReqAt = 0;
+  private webCodecsConfigChecked = new Map<string, boolean>();
   private annexParts: Uint8Array[] = [];
   private annexIsKey = false;
   private annexW = 0;
@@ -187,6 +230,10 @@ export class RustDeskWebClient {
   private connectTimeoutId: number | null = null;
   private approvalCountdownId: number | null = null;
   private offerStartDelayId: number | null = null;
+
+  private receivedAuthNonce: string | null = null;
+  private authChallengePromise: Promise<string | null> | null = null;
+  private resolveAuthChallenge: ((nonce: string | null) => void) | null = null;
 
   private remoteWidth = 1280;
   private remoteHeight = 720;
@@ -210,6 +257,7 @@ export class RustDeskWebClient {
   private frameCounter = 0;
   private lastVideoFrames = 0;
   private lastPingAt = 0;
+  private lastPongAt = 0;
   private latencyMs = 0;
   private hasKernelRtt = false;
   private routeLabel: string = MESSAGES.telemetry.routeNatP2p;
@@ -218,8 +266,11 @@ export class RustDeskWebClient {
   private disconnectNotified = false;
   private lastMoveSentAt = 0;
 
-  private activeUploads = new Map<string, { name: string; size: number; cancelled: boolean }>();
+  private activeUploads = new Map<string, UploadTransferState>();
   private activeDownloads = new Map<string, DownloadBufferState>();
+  private cancelledDownloads = new Set<string>();
+  private incomingClipboardImages = new Map<string, IncomingClipboardImageState>();
+  private uploadQueue: Promise<void> = Promise.resolve();
 
   constructor(callbacks: ClientCallbacks) {
     this.callbacks = callbacks;
@@ -230,8 +281,8 @@ export class RustDeskWebClient {
     this.ctx = canvas ? canvas.getContext('2d', { alpha: false }) : null;
     this.video = video;
     if (this.canvas) {
-      this.canvas.width = this.remoteWidth;
-      this.canvas.height = this.remoteHeight;
+      if (this.canvas.width !== this.remoteWidth) this.canvas.width = this.remoteWidth;
+      if (this.canvas.height !== this.remoteHeight) this.canvas.height = this.remoteHeight;
     }
   }
 
@@ -275,6 +326,28 @@ export class RustDeskWebClient {
     return merged;
   }
 
+  private resetConnectTimer(timeoutMs: number, cleanId: string) {
+    if (this.connectTimeoutId !== null) {
+      window.clearTimeout(this.connectTimeoutId);
+    }
+    this.connectTimeoutId = window.setTimeout(() => {
+      this.connectTimeoutId = null;
+      if (!this.closed && !(this.pc?.connectionState === 'connected' && this.dc?.readyState === 'open')) {
+        this.clearApprovalCountdown();
+        this.callbacks.onPhaseChange('error');
+        this.callbacks.onError(MESSAGES.errors.timeout(cleanId));
+        this.cleanupWebRTC();
+      }
+    }, timeoutMs);
+  }
+
+  private clearConnectTimer() {
+    if (this.connectTimeoutId !== null) {
+      window.clearTimeout(this.connectTimeoutId);
+      this.connectTimeoutId = null;
+    }
+  }
+
   private connectInternal(params: ConnectionParams, forceRelay: boolean) {
     this.disconnect();
     this.closed = false;
@@ -293,6 +366,10 @@ export class RustDeskWebClient {
     this.dynamicIceServers = [];
     this.isRelay = forceRelay;
     this.turnConfigured = Boolean(params.server.turnUrl?.trim());
+    this.receivedAuthNonce = null;
+    this.authChallengePromise = new Promise<string | null>((resolve) => {
+      this.resolveAuthChallenge = resolve;
+    });
     this.routeLabel = this.isDemo
       ? MESSAGES.telemetry.routeSandbox
       : forceRelay
@@ -301,6 +378,7 @@ export class RustDeskWebClient {
     this.decoderMode = this.isDemo
       ? MESSAGES.telemetry.decoderSandbox
       : MESSAGES.telemetry.decoderWebRtcVideo;
+    this.callbacks.onVideoModeChange?.(this.isDemo ? 'canvas' : 'video');
 
     if (this.isDemo) {
       this.startDemoSession();
@@ -323,33 +401,13 @@ export class RustDeskWebClient {
     const ws = new WebSocket(wsUrl);
     this.signalWs = ws;
 
-    const resetConnectTimer = (timeoutMs: number) => {
-      if (this.connectTimeoutId !== null) {
-        window.clearTimeout(this.connectTimeoutId);
-      }
-      this.connectTimeoutId = window.setTimeout(() => {
-        this.connectTimeoutId = null;
-        if (!this.closed && this.pc?.connectionState !== 'connected') {
-          this.clearApprovalCountdown();
-          this.callbacks.onPhaseChange('error');
-          this.callbacks.onError(MESSAGES.errors.timeout(cleanId));
-          this.cleanupWebRTC();
-        }
-      }, timeoutMs);
-    };
-
-    const clearConnectTimer = () => {
-      if (this.connectTimeoutId !== null) {
-        window.clearTimeout(this.connectTimeoutId);
-        this.connectTimeoutId = null;
-      }
-    };
-
-    resetConnectTimer(15000);
+    this.resetConnectTimer(15000, cleanId);
 
     let offerStarted = false;
     const launchOffer = async () => {
-      if (offerStarted || this.closed || ws.readyState !== WebSocket.OPEN) return;
+      if (offerStarted || this.closed || this.signalWs !== ws || ws.readyState !== WebSocket.OPEN) {
+        return;
+      }
       offerStarted = true;
       if (this.offerStartDelayId !== null) {
         window.clearTimeout(this.offerStartDelayId);
@@ -358,13 +416,15 @@ export class RustDeskWebClient {
       try {
         await this.startWebRTCOffer(ws, cleanId, params, forceRelay);
       } catch {
-        clearConnectTimer();
+        if (this.closed || this.signalWs !== ws) return;
+        this.clearConnectTimer();
         this.callbacks.onPhaseChange('error');
         this.callbacks.onError(MESSAGES.errors.webrtcInitFailed);
       }
     };
 
     ws.onopen = () => {
+      if (this.closed || this.signalWs !== ws) return;
       // Wait briefly for signaling worker's immediate room_status (carries dynamic TURN iceServers)
       this.offerStartDelayId = window.setTimeout(() => {
         this.offerStartDelayId = null;
@@ -373,11 +433,22 @@ export class RustDeskWebClient {
     };
 
     ws.onmessage = async (ev) => {
+      if (this.closed || this.signalWs !== ws) return;
       if (typeof ev.data !== 'string') return;
       let msg: Record<string, unknown>;
       try {
         msg = JSON.parse(ev.data) as Record<string, unknown>;
       } catch {
+        return;
+      }
+
+      if (msg.type === 'auth_challenge') {
+        const nonce = typeof msg.authNonce === 'string' ? msg.authNonce.trim() : '';
+        if (nonce) {
+          this.receivedAuthNonce = nonce;
+          this.resolveAuthChallenge?.(nonce);
+          this.resolveAuthChallenge = null;
+        }
         return;
       }
 
@@ -389,7 +460,7 @@ export class RustDeskWebClient {
           );
         }
         if (msg.hostOnline === false) {
-          clearConnectTimer();
+          this.clearConnectTimer();
           if (this.offerStartDelayId !== null) {
             window.clearTimeout(this.offerStartDelayId);
             this.offerStartDelayId = null;
@@ -419,13 +490,13 @@ export class RustDeskWebClient {
             ? msg.timeout
             : 30;
         const timeoutSec = Math.max(5, Math.min(120, Math.round(rawTimeout)));
-        resetConnectTimer((timeoutSec + 5) * 1000);
+        this.resetConnectTimer((timeoutSec + 5) * 1000, cleanId);
         this.startApprovalCountdown(timeoutSec);
         return;
       }
 
       if (msg.type === 'error') {
-        clearConnectTimer();
+        this.clearConnectTimer();
         this.clearApprovalCountdown();
         this.callbacks.onPhaseChange('error');
         const code = String(msg.code ?? '').toLowerCase();
@@ -454,13 +525,14 @@ export class RustDeskWebClient {
       }
 
       if (msg.type === 'auth_answer' && this.pc && typeof msg.sdp === 'string') {
+        const currentPc = this.pc;
         this.clearApprovalCountdown();
         if (typeof msg.width === 'number' && typeof msg.height === 'number') {
           this.remoteWidth = msg.width;
           this.remoteHeight = msg.height;
           if (this.canvas) {
-            this.canvas.width = msg.width;
-            this.canvas.height = msg.height;
+            if (this.canvas.width !== msg.width) this.canvas.width = msg.width;
+            if (this.canvas.height !== msg.height) this.canvas.height = msg.height;
           }
         }
         if (typeof msg.displayCount === 'number' && msg.displayCount > 0) {
@@ -502,19 +574,14 @@ export class RustDeskWebClient {
           audioAvailable: this.audioAvailable,
           audioEnabled: this.audioEnabled,
           qualityPreset: this.qualityPreset,
+          source: 'sync',
         });
 
-        this.activeWebCodecs = Boolean(msg.webcodecs);
+        this.activeWebCodecs = Boolean(msg.webcodecs) && !this.webCodecsFallbackTriggered;
         this.decoderMode = this.activeWebCodecs
           ? MESSAGES.telemetry.decoderWebCodecsHw
           : MESSAGES.telemetry.decoderWebRtcVideo;
-        if (this.activeWebCodecs) {
-          if (this.canvas) this.canvas.style.display = 'block';
-          if (this.video) this.video.style.display = 'none';
-        } else {
-          if (this.canvas) this.canvas.style.display = 'none';
-          if (this.video) this.video.style.display = 'block';
-        }
+        this.callbacks.onVideoModeChange?.(this.activeWebCodecs ? 'canvas' : 'video');
         this.callbacks.onPhaseChange(
           'authenticating',
           forceRelay
@@ -522,6 +589,8 @@ export class RustDeskWebClient {
             : MESSAGES.session.details.negotiatingP2p
         );
         this.emitStats(0);
+        // Keep connect timer active for ICE/DTLS establishment (cleared only on dc.onopen or connected)
+        this.resetConnectTimer(15000, cleanId);
         // Prioritize IPv4 private LAN host candidates (192.168.x.x / 10.x.x.x) over IPv6/srflx
         // so Safari/Chrome on the same Wi-Fi picks 2-4ms L2 IPv4 LAN instead of slow IPv6/NAT routing.
         const prioritizedSdp = msg.sdp
@@ -542,14 +611,15 @@ export class RustDeskWebClient {
           })
           .join('\r\n');
 
-        await this.pc.setRemoteDescription({ type: 'answer', sdp: prioritizedSdp });
-        clearConnectTimer();
+        await currentPc.setRemoteDescription({ type: 'answer', sdp: prioritizedSdp });
+        if (this.closed || this.pc !== currentPc) return;
         return;
       }
 
       if (msg.type === 'ice' && this.pc && msg.candidate) {
+        const currentPc = this.pc;
         try {
-          await this.pc.addIceCandidate(msg.candidate as RTCIceCandidateInit);
+          await currentPc.addIceCandidate(msg.candidate as RTCIceCandidateInit);
         } catch {
           // Ignore late ICE candidates
         }
@@ -557,9 +627,9 @@ export class RustDeskWebClient {
     };
 
     ws.onerror = () => {
-      clearConnectTimer();
+      if (this.closed || this.signalWs !== ws) return;
+      this.clearConnectTimer();
       this.clearApprovalCountdown();
-      if (this.closed) return;
       this.callbacks.onPhaseChange('error');
       this.callbacks.onError(MESSAGES.errors.signalingUnreachable);
     };
@@ -643,8 +713,11 @@ export class RustDeskWebClient {
     this.dcFile = dcFile;
 
     dc.onopen = () => {
+      if (this.closed || this.pc !== pc) return;
+      this.clearConnectTimer();
       this.hasConnectedOnce = true;
       this.disconnectNotified = false;
+      this.lastPongAt = performance.now();
       this.clearApprovalCountdown();
       this.callbacks.onPhaseChange('connected');
       this.emitStats(0);
@@ -656,11 +729,15 @@ export class RustDeskWebClient {
     };
 
     const handleDcMessage = (ev: MessageEvent) => {
+      if (this.closed || this.pc !== pc) return;
       if (typeof ev.data !== 'string') return;
       try {
         const msg = JSON.parse(ev.data) as Record<string, unknown>;
-        if (msg.type === 'pong' && this.lastPingAt > 0 && !this.hasKernelRtt) {
-          this.latencyMs = Math.max(0, Math.round(performance.now() - this.lastPingAt));
+        if (msg.type === 'pong') {
+          this.lastPongAt = performance.now();
+          if (this.lastPingAt > 0 && !this.hasKernelRtt) {
+            this.latencyMs = Math.max(0, Math.round(performance.now() - this.lastPingAt));
+          }
         } else if (
           msg.type === 'resolution_changed' &&
           typeof msg.width === 'number' &&
@@ -685,6 +762,71 @@ export class RustDeskWebClient {
             this.remoteHeight = msg.height;
           }
           this.emitStats(this.frameCounter);
+        } else if (msg.type === 'clipboard_img_start') {
+          const transferId = String(msg.transferId ?? '').trim();
+          const totalChunks = Number(msg.totalChunks ?? 0);
+          const totalLength = Number(msg.totalLength ?? 0);
+          if (
+            transferId &&
+            Number.isInteger(totalChunks) &&
+            totalChunks > 0 &&
+            totalChunks <= 512 &&
+            totalLength > 0 &&
+            totalLength <= CLIPBOARD_IMG_MAX_BASE64_LEN
+          ) {
+            const now = Date.now();
+            for (const [id, entry] of this.incomingClipboardImages.entries()) {
+              if (now - entry.startedAt > 30_000) {
+                this.incomingClipboardImages.delete(id);
+              }
+            }
+            if (this.incomingClipboardImages.size >= 4) {
+              const oldestKey = this.incomingClipboardImages.keys().next().value;
+              if (oldestKey) this.incomingClipboardImages.delete(oldestKey);
+            }
+            this.incomingClipboardImages.set(transferId, {
+              totalChunks,
+              totalLength,
+              chunks: new Array<string>(totalChunks),
+              received: 0,
+              startedAt: now,
+            });
+          }
+        } else if (msg.type === 'clipboard_img_chunk') {
+          const transferId = String(msg.transferId ?? '').trim();
+          const index = Number(msg.index);
+          const chunk = typeof msg.chunk === 'string' ? msg.chunk : '';
+          const entry = transferId ? this.incomingClipboardImages.get(transferId) : undefined;
+          if (
+            entry &&
+            Number.isInteger(index) &&
+            index >= 0 &&
+            index < entry.totalChunks &&
+            chunk.length > 0
+          ) {
+            if (entry.chunks[index] === undefined) {
+              entry.received += 1;
+            }
+            entry.chunks[index] = chunk;
+          }
+        } else if (msg.type === 'clipboard_img_end') {
+          const transferId = String(msg.transferId ?? '').trim();
+          const entry = transferId ? this.incomingClipboardImages.get(transferId) : undefined;
+          if (transferId) {
+            this.incomingClipboardImages.delete(transferId);
+          }
+          if (entry && entry.received === entry.totalChunks) {
+            const imageBase64 = entry.chunks.join('');
+            if (
+              imageBase64.length > 0 &&
+              imageBase64.length <= CLIPBOARD_IMG_MAX_BASE64_LEN
+            ) {
+              this.callbacks.onClipboardData?.({
+                kind: 'image',
+                imageBase64,
+              });
+            }
+          }
         } else if (msg.type === 'clipboard_data') {
           const kind = String(msg.kind ?? '').toLowerCase();
           if (
@@ -713,21 +855,41 @@ export class RustDeskWebClient {
             preset === 'low'
           ) {
             this.qualityPreset = preset;
-            this.callbacks.onControlStateChange?.({ qualityPreset: preset });
+            this.callbacks.onControlStateChange?.({ qualityPreset: preset, source: 'sync' });
             this.emitStats(this.frameCounter);
           }
         } else if (msg.type === 'audio_state' || msg.type === 'audio_changed') {
           if (typeof msg.available === 'boolean') {
             this.audioAvailable = msg.available;
           }
-          if (typeof msg.enabled === 'boolean') {
-            this.audioEnabled = msg.enabled;
-            if (this.audioEl) this.audioEl.muted = !this.audioEnabled;
+          if (msg.ok === false) {
+            this.audioEnabled = false;
+            if (this.audioEl) this.audioEl.muted = true;
+            this.callbacks.onControlStateChange?.({
+              audioAvailable: this.audioAvailable,
+              audioEnabled: false,
+              source: 'audio',
+              ok: false,
+            });
+          } else {
+            if (typeof msg.enabled === 'boolean') {
+              this.audioEnabled = msg.enabled;
+              if (this.audioEl) {
+                this.audioEl.muted = !this.audioEnabled;
+                if (this.audioEnabled && this.audioEl.srcObject) {
+                  this.audioEl.play().catch(() => {
+                    // Safari autoplay restriction handled when user toggles audio
+                  });
+                }
+              }
+            }
+            this.callbacks.onControlStateChange?.({
+              audioAvailable: this.audioAvailable,
+              audioEnabled: this.audioEnabled,
+              source: 'audio',
+              ok: true,
+            });
           }
-          this.callbacks.onControlStateChange?.({
-            audioAvailable: this.audioAvailable,
-            audioEnabled: this.audioEnabled,
-          });
           this.emitStats(this.frameCounter);
         } else if (
           msg.type === 'privacy_curtain_state' ||
@@ -735,20 +897,37 @@ export class RustDeskWebClient {
           msg.type === 'privacy_state'
         ) {
           if (msg.ok === false) {
-            this.callbacks.onControlStateChange?.({ privacyCurtain: false });
-            this.callbacks.onFileError?.(MESSAGES.errors.privacyCurtainFailed);
+            this.callbacks.onControlStateChange?.({
+              privacyCurtain: false,
+              source: 'privacy_curtain',
+              ok: false,
+            });
           } else if (typeof msg.enabled === 'boolean') {
-            this.callbacks.onControlStateChange?.({ privacyCurtain: msg.enabled });
+            this.callbacks.onControlStateChange?.({
+              privacyCurtain: msg.enabled,
+              source: 'privacy_curtain',
+              ok: true,
+            });
           }
         } else if (
           msg.type === 'host_input_lock_state' ||
           msg.type === 'host_input_lock_changed'
         ) {
-          if (typeof msg.locked === 'boolean') {
-            this.callbacks.onControlStateChange?.({ hostInputLocked: msg.locked });
+          if (msg.ok === false) {
+            this.callbacks.onControlStateChange?.({
+              hostInputLocked: false,
+              source: 'host_input_lock',
+              ok: false,
+            });
+          } else if (typeof msg.locked === 'boolean' || typeof msg.enabled === 'boolean') {
+            this.callbacks.onControlStateChange?.({
+              hostInputLocked: Boolean(msg.locked ?? msg.enabled),
+              source: 'host_input_lock',
+              ok: true,
+            });
           }
         } else if (msg.type === 'control_state') {
-          const update: ControlStateUpdate = {};
+          const update: ControlStateUpdate = { source: 'sync' };
           if (typeof msg.privacyCurtain === 'boolean') {
             update.privacyCurtain = msg.privacyCurtain;
           }
@@ -784,6 +963,7 @@ export class RustDeskWebClient {
     dcFast.onmessage = handleDcMessage;
 
     pc.ontrack = (event) => {
+      if (this.closed || this.pc !== pc) return;
       if (event.track.kind === 'audio') {
         // Dedicated system audio pipeline — NEVER touches this.video!
         const audioStream = event.streams[0] || new MediaStream([event.track]);
@@ -801,6 +981,7 @@ export class RustDeskWebClient {
         this.callbacks.onControlStateChange?.({
           audioAvailable: true,
           audioEnabled: this.audioEnabled,
+          source: 'sync',
         });
         this.emitStats(this.frameCounter);
         return;
@@ -830,6 +1011,7 @@ export class RustDeskWebClient {
     };
 
     pc.onicecandidate = (event) => {
+      if (this.closed || this.pc !== pc) return;
       if (event.candidate && ws.readyState === WebSocket.OPEN) {
         ws.send(
           JSON.stringify({
@@ -841,8 +1023,9 @@ export class RustDeskWebClient {
     };
 
     pc.onconnectionstatechange = () => {
-      if (this.closed) return;
+      if (this.closed || this.pc !== pc) return;
       if (pc.connectionState === 'connected') {
+        this.clearConnectTimer();
         this.hasConnectedOnce = true;
         this.disconnectNotified = false;
         this.callbacks.onPhaseChange('connected');
@@ -876,15 +1059,25 @@ export class RustDeskWebClient {
     };
 
     const offer = await pc.createOffer();
+    if (this.closed || this.pc !== pc) return;
+
     // Raise SDP bandwidth ceiling to 8 Mbps for razor-sharp 1080p desktop text
     const highBitrateSdp = (offer.sdp ?? '').replace(
       /(m=video[^\r\n]+\r\n)/,
       '$1b=AS:8000\r\n'
     );
     await pc.setLocalDescription({ type: 'offer', sdp: highBitrateSdp });
+    if (this.closed || this.pc !== pc) return;
 
-    // Wait briefly for initial STUN/TURN ICE candidates before sending auth_offer
-    await new Promise<void>((resolve) => {
+    // Wait for Host-issued auth_challenge nonce (up to 2000ms) IN PARALLEL with ICE gathering (1200ms)
+    const challengeWait = this.receivedAuthNonce
+      ? Promise.resolve(this.receivedAuthNonce)
+      : Promise.race<string | null>([
+          this.authChallengePromise ?? Promise.resolve(null),
+          new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 2000)),
+        ]);
+
+    const iceWait = new Promise<void>((resolve) => {
       if (pc.iceGatheringState === 'complete') {
         resolve();
         return;
@@ -898,11 +1091,24 @@ export class RustDeskWebClient {
       };
     });
 
-    const authNonce = generateRandomHex(8);
+    const [hostNonce] = await Promise.all([challengeWait, iceWait]);
+    if (this.closed || this.pc !== pc) return;
+
+    const authNonce = hostNonce || this.receivedAuthNonce || generateRandomHex(8);
     let passwordHash: string | null = null;
     if (params.password) {
       passwordHash = await computeSha256Hex(`${cleanId}:${authNonce}:${params.password}`);
+      if (this.closed || this.pc !== pc) return;
+      if (!passwordHash) {
+        this.clearConnectTimer();
+        this.callbacks.onPhaseChange('error');
+        this.callbacks.onError(MESSAGES.errors.genericAuthFailed);
+        this.cleanupWebRTC();
+        return;
+      }
     }
+
+    if (ws.readyState !== WebSocket.OPEN) return;
 
     this.callbacks.onPhaseChange(
       'authenticating',
@@ -924,8 +1130,6 @@ export class RustDeskWebClient {
     };
     if (passwordHash) {
       offerPayload.passwordHash = passwordHash;
-    } else if (params.password) {
-      offerPayload.password = params.password;
     }
 
     ws.send(JSON.stringify(offerPayload));
@@ -990,9 +1194,38 @@ export class RustDeskWebClient {
       if (msg.type === 'file_download_start') {
         const transferId = String(msg.transferId ?? '').trim();
         if (!transferId) return;
+
+        // Prevent resurrecting a download cancelled before file_download_start arrived
+        if (this.cancelledDownloads.has(transferId)) {
+          if (this.dcFile && this.dcFile.readyState === 'open') {
+            this.dcFile.send(JSON.stringify({ type: 'file_cancel', transferId }));
+          }
+          return;
+        }
+
         const existing = this.activeDownloads.get(transferId);
         const name = String(msg.name ?? existing?.name ?? 'download');
         const size = Number(msg.size ?? existing?.size ?? 0);
+
+        // Mobile / iOS Safari Jetsam OOM guard (> 250 MB)
+        if (isMobileOrIosBrowser() && size > MOBILE_MAX_DOWNLOAD_BYTES) {
+          this.markDownloadCancelled(transferId);
+          this.activeDownloads.delete(transferId);
+          if (this.dcFile && this.dcFile.readyState === 'open') {
+            this.dcFile.send(JSON.stringify({ type: 'file_cancel', transferId }));
+          }
+          this.callbacks.onFileProgress?.({
+            transferId,
+            direction: 'download',
+            name,
+            size,
+            transferred: 0,
+            status: 'error',
+          });
+          this.callbacks.onFileError?.(MESSAGES.errors.fileTooLargeMobile);
+          return;
+        }
+
         const state: DownloadBufferState = existing ?? {
           transferId,
           name,
@@ -1021,7 +1254,7 @@ export class RustDeskWebClient {
         const dl = this.activeDownloads.get(transferId);
         if (!dl) return;
         this.activeDownloads.delete(transferId);
-        if (dl.cancelled) return;
+        if (dl.cancelled || this.cancelledDownloads.has(transferId)) return;
 
         try {
           const blob = new Blob(dl.chunks as BlobPart[], {
@@ -1034,7 +1267,7 @@ export class RustDeskWebClient {
           document.body.appendChild(a);
           a.click();
           document.body.removeChild(a);
-          window.setTimeout(() => URL.revokeObjectURL(url), 10000);
+          window.setTimeout(() => URL.revokeObjectURL(url), BLOB_REVOKE_DELAY_MS);
         } catch {
           this.callbacks.onFileError?.(MESSAGES.errors.fileTransferFailed);
         }
@@ -1051,6 +1284,33 @@ export class RustDeskWebClient {
       }
 
       if (msg.type === 'file_upload_complete') {
+        const transferId = String(msg.transferId ?? '').trim();
+        const ul = transferId ? this.activeUploads.get(transferId) : undefined;
+        if (ul) {
+          this.activeUploads.delete(transferId);
+          if (msg.ok === false) {
+            ul.failed = true;
+            this.callbacks.onFileProgress?.({
+              transferId,
+              direction: 'upload',
+              name: ul.name,
+              size: ul.size,
+              transferred: ul.transferred,
+              status: 'error',
+            });
+            this.callbacks.onFileError?.(MESSAGES.errors.fileTransferFailed);
+          } else {
+            this.callbacks.onFileProgress?.({
+              transferId,
+              direction: 'upload',
+              name: ul.name,
+              size: ul.size,
+              transferred: ul.size,
+              status: 'done',
+            });
+          }
+          ul.resolveAck?.();
+        }
         return;
       }
 
@@ -1071,16 +1331,18 @@ export class RustDeskWebClient {
           }
           const ul = this.activeUploads.get(transferId);
           if (ul) {
-            ul.cancelled = true;
+            // Mark failed (NOT cancelled) so upload loop preserves status: 'error'
+            ul.failed = true;
             this.activeUploads.delete(transferId);
             this.callbacks.onFileProgress?.({
               transferId,
               direction: 'upload',
               name: ul.name,
               size: ul.size,
-              transferred: 0,
+              transferred: ul.transferred,
               status: 'error',
             });
+            ul.resolveAck?.();
           }
         }
         this.callbacks.onFileError?.(MESSAGES.errors.fileTransferFailed);
@@ -1093,11 +1355,31 @@ export class RustDeskWebClient {
       const header = new Uint8Array(ev.data, 0, 8);
       const transferId = new TextDecoder().decode(header).replace(/\0+$/g, '').trim();
       const dl = this.activeDownloads.get(transferId);
-      if (!dl || dl.cancelled) return;
+      if (!dl || dl.cancelled || this.cancelledDownloads.has(transferId)) return;
 
       const chunk = new Uint8Array(ev.data.slice(8));
-      dl.chunks.push(chunk);
       dl.transferred += chunk.byteLength;
+
+      if (isMobileOrIosBrowser() && dl.transferred > MOBILE_MAX_DOWNLOAD_BYTES) {
+        dl.cancelled = true;
+        this.markDownloadCancelled(transferId);
+        this.activeDownloads.delete(transferId);
+        if (this.dcFile && this.dcFile.readyState === 'open') {
+          this.dcFile.send(JSON.stringify({ type: 'file_cancel', transferId }));
+        }
+        this.callbacks.onFileProgress?.({
+          transferId,
+          direction: 'download',
+          name: dl.name,
+          size: dl.size,
+          transferred: dl.transferred,
+          status: 'error',
+        });
+        this.callbacks.onFileError?.(MESSAGES.errors.fileTooLargeMobile);
+        return;
+      }
+
+      dl.chunks.push(chunk);
 
       const now = performance.now();
       if (now - dl.lastEmitAt >= 60 || (dl.size > 0 && dl.transferred >= dl.size)) {
@@ -1132,8 +1414,44 @@ export class RustDeskWebClient {
     return 'avc1.42c028';
   }
 
+  private requestKeyframeThrottled(): void {
+    const now = performance.now();
+    if (now - this.lastKeyframeReqAt < KEYFRAME_REQ_COOLDOWN_MS) return;
+    this.lastKeyframeReqAt = now;
+    this.requestKeyframe();
+  }
+
+  private fallbackToVideoElement(): void {
+    this.activeWebCodecs = false;
+    this.webCodecsFallbackTriggered = true;
+    this.configuredCodec = '';
+    this.configuredW = 0;
+    this.configuredH = 0;
+    this.annexParts.length = 0;
+    if (this.videoDecoder) {
+      try {
+        if (this.videoDecoder.state !== 'closed') {
+          this.videoDecoder.close();
+        }
+      } catch {
+        // ignore
+      }
+      this.videoDecoder = null;
+    }
+    this.decoderMode = MESSAGES.telemetry.decoderWebRtcVideo;
+    this.callbacks.onVideoModeChange?.('video');
+    if (this.video && this.video.srcObject) {
+      this.video.play().catch(() => {
+        // Autoplay muted retry handled by browser
+      });
+    }
+    this.emitStats(this.frameCounter);
+  }
+
   private handleAnnexBFrame(buf: ArrayBuffer) {
-    if (buf.byteLength <= 5 || this.closed) return;
+    if (buf.byteLength <= 5 || this.closed || !this.activeWebCodecs || this.webCodecsFallbackTriggered) {
+      return;
+    }
     const view = new Uint8Array(buf);
     const flags = view[0];
     const isKeyFrag = (flags & 1) !== 0;
@@ -1180,13 +1498,48 @@ export class RustDeskWebClient {
       this.remoteWidth = w;
       this.remoteHeight = h;
       if (this.canvas) {
-        this.canvas.width = w;
-        this.canvas.height = h;
+        if (this.canvas.width !== w) this.canvas.width = w;
+        if (this.canvas.height !== h) this.canvas.height = h;
       }
     }
 
     if (isKey) {
       const codec = this.extractAvcCodec(payload);
+      if (this.webCodecsConfigChecked.get(codec) === false) {
+        this.fallbackToVideoElement();
+        return;
+      }
+
+      if (
+        !this.webCodecsConfigChecked.has(codec) &&
+        typeof VideoDecoder !== 'undefined' &&
+        typeof VideoDecoder.isConfigSupported === 'function'
+      ) {
+        void VideoDecoder.isConfigSupported({
+          codec,
+          optimizeForLatency: true,
+          hardwareAcceleration: 'prefer-hardware',
+        })
+          .then((res) => {
+            if (res.supported) {
+              this.webCodecsConfigChecked.set(codec, true);
+              return;
+            }
+            return VideoDecoder.isConfigSupported({
+              codec,
+              optimizeForLatency: true,
+            }).then((res2) => {
+              this.webCodecsConfigChecked.set(codec, Boolean(res2.supported));
+              if (!res2.supported && this.activeWebCodecs && !this.closed) {
+                this.fallbackToVideoElement();
+              }
+            });
+          })
+          .catch(() => {
+            // Runtime error counter handles fallback if decode fails
+          });
+      }
+
       if (
         !this.videoDecoder ||
         this.videoDecoder.state === 'closed' ||
@@ -1203,6 +1556,7 @@ export class RustDeskWebClient {
         }
         this.videoDecoder = new VideoDecoder({
           output: (frame) => {
+            this.videoDecoderErrors = 0;
             if (this.ctx && this.canvas) {
               if (this.canvas.width !== frame.displayWidth || this.canvas.height !== frame.displayHeight) {
                 this.canvas.width = frame.displayWidth;
@@ -1216,10 +1570,13 @@ export class RustDeskWebClient {
             frame.close();
           },
           error: () => {
+            this.videoDecoderErrors += 1;
             this.configuredCodec = '';
-            if (this.dc && this.dc.readyState === 'open') {
-              this.dc.send('{"type":"request_keyframe"}');
+            if (this.videoDecoderErrors >= 2) {
+              this.fallbackToVideoElement();
+              return;
             }
+            this.requestKeyframeThrottled();
           },
         });
         try {
@@ -1229,10 +1586,20 @@ export class RustDeskWebClient {
             hardwareAcceleration: 'prefer-hardware',
           });
         } catch {
-          this.videoDecoder.configure({
-            codec,
-            optimizeForLatency: true,
-          });
+          try {
+            this.videoDecoder.configure({
+              codec,
+              optimizeForLatency: true,
+            });
+          } catch {
+            this.videoDecoderErrors += 1;
+            if (this.videoDecoderErrors >= 2) {
+              this.fallbackToVideoElement();
+            } else {
+              this.requestKeyframeThrottled();
+            }
+            return;
+          }
         }
         this.decoderMode = MESSAGES.telemetry.decoderWebCodecsHw;
         this.configuredCodec = codec;
@@ -1242,9 +1609,15 @@ export class RustDeskWebClient {
     }
 
     if (!this.videoDecoder || this.videoDecoder.state !== 'configured') {
-      if (!isKey && this.dc && this.dc.readyState === 'open') {
-        this.dc.send('{"type":"request_keyframe"}');
+      if (!isKey) {
+        this.requestKeyframeThrottled();
       }
+      return;
+    }
+
+    // Prevent decoder queue backlog under network jitter / slow mobile decode
+    if (!isKey && this.videoDecoder.decodeQueueSize > 4) {
+      this.requestKeyframeThrottled();
       return;
     }
 
@@ -1257,8 +1630,11 @@ export class RustDeskWebClient {
         })
       );
     } catch {
-      if (this.dc && this.dc.readyState === 'open') {
-        this.dc.send('{"type":"request_keyframe"}');
+      this.videoDecoderErrors += 1;
+      if (this.videoDecoderErrors >= 2) {
+        this.fallbackToVideoElement();
+      } else {
+        this.requestKeyframeThrottled();
       }
     }
   }
@@ -1416,6 +1792,29 @@ export class RustDeskWebClient {
         });
       }
 
+      if (!this.isDemo && !this.closed && this.hasConnectedOnce && this.lastPongAt > 0) {
+        if (
+          document.visibilityState !== 'hidden' &&
+          performance.now() - this.lastPongAt > PONG_WATCHDOG_TIMEOUT_MS
+        ) {
+          if (!this.disconnectNotified) {
+            this.disconnectNotified = true;
+            if (this.statsInterval !== null) {
+              window.clearInterval(this.statsInterval);
+              this.statsInterval = null;
+            }
+            this.cleanupWebRTC();
+            if (this.callbacks.onUnexpectedDisconnect) {
+              this.callbacks.onUnexpectedDisconnect();
+            } else {
+              this.callbacks.onPhaseChange('error');
+              this.callbacks.onError(MESSAGES.errors.p2pDisconnected);
+            }
+          }
+          return;
+        }
+      }
+
       if (pingChannel) {
         this.lastPingAt = performance.now();
         pingChannel.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
@@ -1462,7 +1861,29 @@ export class RustDeskWebClient {
 
   public isConnected(): boolean {
     if (this.isDemo) return !this.closed;
-    return !this.closed && (this.pc?.connectionState === 'connected' || this.dc?.readyState === 'open');
+    return (
+      !this.closed &&
+      this.pc?.connectionState === 'connected' &&
+      this.dc?.readyState === 'open'
+    );
+  }
+
+  public resumeOnForeground(): void {
+    if (this.closed) return;
+    if (this.lastPongAt > 0) {
+      // Give active foreground session a brief grace window for fresh pong after tab resume
+      this.lastPongAt = Math.max(this.lastPongAt, performance.now() - 3000);
+    }
+    if (this.audioEl && this.audioStream) {
+      this.audioEl.srcObject = this.audioStream;
+      this.audioEl.muted = !this.audioEnabled;
+      if (this.audioEnabled) {
+        this.audioEl.play().catch(() => {
+          // Safari autoplay restriction handled when user toggles audio
+        });
+      }
+    }
+    this.requestKeyframe();
   }
 
   public requestKeyframe(): void {
@@ -1488,10 +1909,66 @@ export class RustDeskWebClient {
     }
   }
 
-  public sendClipboardImageToHost(imageBase64: string): void {
-    if (this.isDemo) return;
-    if (this.dc && this.dc.readyState === 'open') {
-      this.dc.send(JSON.stringify({ type: 'clipboard_set_image', imageBase64 }));
+  public async sendClipboardImageToHost(imageBase64: string): Promise<boolean> {
+    if (this.isDemo) return false;
+    const dc = this.dc;
+    if (!dc || dc.readyState !== 'open') return false;
+
+    const totalLength = imageBase64.length;
+    if (totalLength === 0) return false;
+    if (totalLength > CLIPBOARD_IMG_MAX_BASE64_LEN) {
+      this.callbacks.onFileError?.(MESSAGES.errors.clipboardImageTooLarge);
+      return false;
+    }
+
+    const transferId = generateRandomHex(4);
+    const totalChunks = Math.ceil(totalLength / CLIPBOARD_IMG_CHUNK_SIZE);
+
+    try {
+      dc.send(
+        JSON.stringify({
+          type: 'clipboard_img_start',
+          transferId,
+          totalChunks,
+          totalLength,
+        })
+      );
+
+      for (let index = 0; index < totalChunks; index++) {
+        if (this.closed || this.dc !== dc || dc.readyState !== 'open') {
+          return false;
+        }
+        while (
+          !this.closed &&
+          this.dc === dc &&
+          dc.readyState === 'open' &&
+          dc.bufferedAmount > CLIPBOARD_IMG_BACKPRESSURE_HIGH
+        ) {
+          await new Promise<void>((resolve) => window.setTimeout(resolve, 12));
+        }
+        if (this.closed || this.dc !== dc || dc.readyState !== 'open') {
+          return false;
+        }
+
+        const start = index * CLIPBOARD_IMG_CHUNK_SIZE;
+        const chunk = imageBase64.slice(start, start + CLIPBOARD_IMG_CHUNK_SIZE);
+        dc.send(
+          JSON.stringify({
+            type: 'clipboard_img_chunk',
+            transferId,
+            index,
+            chunk,
+          })
+        );
+      }
+
+      if (this.closed || this.dc !== dc || dc.readyState !== 'open') {
+        return false;
+      }
+      dc.send(JSON.stringify({ type: 'clipboard_img_end', transferId }));
+      return true;
+    } catch {
+      return false;
     }
   }
 
@@ -1529,38 +2006,62 @@ export class RustDeskWebClient {
       return false;
     }
 
-    if (this.dc && this.dc.readyState === 'open') {
-      this.dc.send(JSON.stringify({ type: 'set_audio', enabled }));
-    }
-
     if (!enabled) {
+      if (this.dc && this.dc.readyState === 'open') {
+        this.dc.send(JSON.stringify({ type: 'set_audio', enabled: false }));
+      }
       this.audioEnabled = false;
       if (this.audioEl) {
         this.audioEl.muted = true;
       }
-      this.callbacks.onControlStateChange?.({ audioEnabled: false });
       this.emitStats(this.frameCounter);
       return false;
     }
 
+    // Synchronously unlock WebKit/iPadOS audio gesture BEFORE any await
+    let playPromise: Promise<void> | null = null;
+    const hadSrcObject = Boolean(this.audioEl?.srcObject);
     if (this.audioEl) {
       this.audioEl.muted = false;
-      if (this.audioEl.srcObject) {
-        try {
-          await this.audioEl.play();
-        } catch {
-          this.audioEl.muted = true;
-          this.audioEnabled = false;
-          this.callbacks.onControlStateChange?.({ audioEnabled: false });
-          this.emitStats(this.frameCounter);
-          return false;
+      playPromise = this.audioEl.play();
+      playPromise.catch(() => {
+        // Handled below if srcObject was already attached
+      });
+    }
+
+    if (this.dc && this.dc.readyState === 'open') {
+      this.dc.send(JSON.stringify({ type: 'set_audio', enabled: true }));
+    } else {
+      if (this.audioEl) this.audioEl.muted = true;
+      this.audioEnabled = false;
+      this.callbacks.onControlStateChange?.({
+        audioEnabled: false,
+        source: 'audio',
+        ok: false,
+      });
+      return false;
+    }
+
+    if (playPromise && hadSrcObject) {
+      try {
+        await playPromise;
+      } catch {
+        if (this.audioEl) this.audioEl.muted = true;
+        this.audioEnabled = false;
+        if (this.dc && this.dc.readyState === 'open') {
+          this.dc.send(JSON.stringify({ type: 'set_audio', enabled: false }));
         }
+        this.callbacks.onControlStateChange?.({
+          audioEnabled: false,
+          source: 'audio',
+          ok: false,
+        });
+        this.emitStats(this.frameCounter);
+        return false;
       }
     }
 
-    this.audioEnabled = true;
-    this.callbacks.onControlStateChange?.({ audioEnabled: true });
-    this.emitStats(this.frameCounter);
+    // Wait for Host audio_state confirmation to finalize state and toast
     return true;
   }
 
@@ -1602,8 +2103,24 @@ export class RustDeskWebClient {
     }
   }
 
-  public async uploadFile(file: File, dirPath: string): Promise<void> {
-    if (this.isDemo) return;
+  private markDownloadCancelled(transferId: string): void {
+    this.cancelledDownloads.add(transferId);
+    window.setTimeout(() => {
+      this.cancelledDownloads.delete(transferId);
+    }, 30_000);
+  }
+
+  public uploadFile(file: File, dirPath: string): Promise<void> {
+    const task = this.uploadQueue.then(
+      () => this.uploadFileInternal(file, dirPath),
+      () => this.uploadFileInternal(file, dirPath)
+    );
+    this.uploadQueue = task.catch(() => {});
+    return task;
+  }
+
+  private async uploadFileInternal(file: File, dirPath: string): Promise<void> {
+    if (this.isDemo || this.closed) return;
     if (!this.dcFile || this.dcFile.readyState !== 'open') {
       this.callbacks.onFileError?.(MESSAGES.errors.fileTransferFailed);
       return;
@@ -1611,7 +2128,14 @@ export class RustDeskWebClient {
 
     const transferId = generateRandomHex(4); // 8 ASCII hex chars
     const idBytes = new TextEncoder().encode(transferId);
-    const uploadState = { name: file.name, size: file.size, cancelled: false };
+    const uploadState: UploadTransferState = {
+      name: file.name,
+      size: file.size,
+      transferred: 0,
+      cancelled: false,
+      failed: false,
+      awaitingAck: false,
+    };
     this.activeUploads.set(transferId, uploadState);
 
     this.dcFile.send(
@@ -1640,6 +2164,7 @@ export class RustDeskWebClient {
     try {
       while (offset < file.size) {
         if (
+          uploadState.failed ||
           uploadState.cancelled ||
           this.closed ||
           !this.dcFile ||
@@ -1652,6 +2177,7 @@ export class RustDeskWebClient {
           this.dcFile &&
           this.dcFile.readyState === 'open' &&
           this.dcFile.bufferedAmount > FILE_BACKPRESSURE_HIGH &&
+          !uploadState.failed &&
           !uploadState.cancelled &&
           !this.closed
         ) {
@@ -1659,6 +2185,7 @@ export class RustDeskWebClient {
         }
 
         if (
+          uploadState.failed ||
           uploadState.cancelled ||
           this.closed ||
           !this.dcFile ||
@@ -1669,28 +2196,47 @@ export class RustDeskWebClient {
 
         const end = Math.min(file.size, offset + FILE_CHUNK_SIZE);
         const sliceBuf = await file.slice(offset, end).arrayBuffer();
+        if (
+          uploadState.failed ||
+          uploadState.cancelled ||
+          this.closed ||
+          !this.dcFile ||
+          this.dcFile.readyState !== 'open'
+        ) {
+          break;
+        }
+
         const packet = new Uint8Array(8 + sliceBuf.byteLength);
         packet.set(idBytes.subarray(0, 8), 0);
         packet.set(new Uint8Array(sliceBuf), 8);
 
         this.dcFile.send(packet.buffer);
         offset = end;
+        uploadState.transferred = offset;
 
         const now = performance.now();
         if (now - lastEmitAt >= 60 || offset >= file.size) {
           lastEmitAt = now;
+          const displayTransferred =
+            file.size > 0
+              ? Math.min(offset, Math.max(0, Math.min(file.size - 1, Math.floor(file.size * 0.99))))
+              : 0;
           this.callbacks.onFileProgress?.({
             transferId,
             direction: 'upload',
             name: file.name,
             size: file.size,
-            transferred: offset,
+            transferred: displayTransferred,
             status: 'active',
           });
         }
       }
 
-      if (uploadState.cancelled) {
+      if (uploadState.failed) {
+        // Error state already emitted by file_error handler — do not overwrite with cancelled
+        this.activeUploads.delete(transferId);
+      } else if (uploadState.cancelled) {
+        this.activeUploads.delete(transferId);
         this.callbacks.onFileProgress?.({
           transferId,
           direction: 'upload',
@@ -1700,6 +2246,11 @@ export class RustDeskWebClient {
           status: 'cancelled',
         });
       } else if (this.dcFile && this.dcFile.readyState === 'open' && !this.closed) {
+        uploadState.awaitingAck = true;
+        const ackPromise = new Promise<void>((resolve) => {
+          uploadState.resolveAck = resolve;
+        });
+
         this.dcFile.send(
           JSON.stringify({
             type: 'file_upload_end',
@@ -1708,15 +2259,49 @@ export class RustDeskWebClient {
             size: file.size,
           })
         );
+
+        // Hold at 99% uploading until Host confirms file_upload_complete (ok: true)
+        const pendingTransferred =
+          file.size > 0
+            ? Math.max(0, Math.min(file.size - 1, Math.floor(file.size * 0.99)))
+            : 0;
         this.callbacks.onFileProgress?.({
           transferId,
           direction: 'upload',
           name: file.name,
           size: file.size,
-          transferred: file.size,
-          status: 'done',
+          transferred: pendingTransferred,
+          status: 'active',
         });
+
+        let ackTimerId: number | null = null;
+        await Promise.race([
+          ackPromise,
+          new Promise<void>((resolve) => {
+            ackTimerId = window.setTimeout(resolve, 30_000);
+          }),
+        ]);
+        if (ackTimerId !== null) {
+          window.clearTimeout(ackTimerId);
+        }
+
+        // If still in activeUploads after ackPromise/timeout, Host never acknowledged
+        if (this.activeUploads.has(transferId)) {
+          this.activeUploads.delete(transferId);
+          if (!uploadState.failed && !uploadState.cancelled && !this.closed) {
+            this.callbacks.onFileProgress?.({
+              transferId,
+              direction: 'upload',
+              name: file.name,
+              size: file.size,
+              transferred: pendingTransferred,
+              status: 'error',
+            });
+            this.callbacks.onFileError?.(MESSAGES.errors.fileTransferFailed);
+          }
+        }
       } else {
+        this.activeUploads.delete(transferId);
         this.callbacks.onFileProgress?.({
           transferId,
           direction: 'upload',
@@ -1728,17 +2313,18 @@ export class RustDeskWebClient {
         this.callbacks.onFileError?.(MESSAGES.errors.fileTransferFailed);
       }
     } catch {
-      this.callbacks.onFileProgress?.({
-        transferId,
-        direction: 'upload',
-        name: file.name,
-        size: file.size,
-        transferred: offset,
-        status: 'error',
-      });
-      this.callbacks.onFileError?.(MESSAGES.errors.fileTransferFailed);
-    } finally {
       this.activeUploads.delete(transferId);
+      if (!uploadState.failed) {
+        this.callbacks.onFileProgress?.({
+          transferId,
+          direction: 'upload',
+          name: file.name,
+          size: file.size,
+          transferred: offset,
+          status: 'error',
+        });
+        this.callbacks.onFileError?.(MESSAGES.errors.fileTransferFailed);
+      }
     }
   }
 
@@ -1781,9 +2367,22 @@ export class RustDeskWebClient {
   }
 
   public cancelFileTransfer(transferId: string): void {
+    this.markDownloadCancelled(transferId);
     const ul = this.activeUploads.get(transferId);
     if (ul) {
       ul.cancelled = true;
+      if (ul.awaitingAck) {
+        this.activeUploads.delete(transferId);
+        this.callbacks.onFileProgress?.({
+          transferId,
+          direction: 'upload',
+          name: ul.name,
+          size: ul.size,
+          transferred: ul.transferred,
+          status: 'cancelled',
+        });
+        ul.resolveAck?.();
+      }
     }
     const dl = this.activeDownloads.get(transferId);
     if (dl) {
@@ -1804,26 +2403,41 @@ export class RustDeskWebClient {
   }
 
   private cleanupWebRTC() {
-    if (this.connectTimeoutId !== null) {
-      window.clearTimeout(this.connectTimeoutId);
-      this.connectTimeoutId = null;
-    }
+    this.clearConnectTimer();
     if (this.offerStartDelayId !== null) {
       window.clearTimeout(this.offerStartDelayId);
       this.offerStartDelayId = null;
     }
     this.clearApprovalCountdown();
+    this.resolveAuthChallenge?.(null);
+    this.resolveAuthChallenge = null;
+    this.authChallengePromise = null;
+    this.receivedAuthNonce = null;
     this.hasKernelRtt = false;
     this.activeWebCodecs = false;
+    this.webCodecsFallbackTriggered = false;
+    this.videoDecoderErrors = 0;
+    this.lastKeyframeReqAt = 0;
     this.configuredCodec = '';
+    this.configuredW = 0;
+    this.configuredH = 0;
+    this.chunkTs = 0;
+    this.annexParts.length = 0;
+    this.annexIsKey = false;
+    this.annexW = 0;
+    this.annexH = 0;
+    this.lastPongAt = 0;
     this.audioStream = null;
     this.audioEnabled = false;
     this.audioAvailable = false;
     for (const ul of this.activeUploads.values()) {
       ul.cancelled = true;
+      ul.resolveAck?.();
     }
     this.activeUploads.clear();
     this.activeDownloads.clear();
+    this.cancelledDownloads.clear();
+    this.incomingClipboardImages.clear();
 
     if (this.videoDecoder) {
       try {

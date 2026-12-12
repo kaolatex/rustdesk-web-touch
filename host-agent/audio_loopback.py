@@ -1,8 +1,8 @@
 """
-WASAPI System Audio Loopback Track for TouchDesk Host v1.2.1.
+WASAPI System Audio Loopback Track for TouchDesk Host v1.2.3.
 Captures live Windows playback audio via PyAudioWPatch (WASAPI Loopback),
 resamples to 48 kHz stereo s16 20ms (960-sample) WebRTC Opus frames via PyAV,
-and consumes 0% audio capture CPU while disabled.
+consumes 0% audio capture CPU while disabled, and auto-recovers on HDMI/device wake.
 """
 
 from __future__ import annotations
@@ -83,13 +83,16 @@ class WasapiLoopbackAudioTrack(MediaStreamTrack):
         self._pts = 0
         self._next_frame_at: Optional[float] = None
         self._available_cached: Optional[bool] = None
+        self._last_callback_at: float = 0.0
+        self._reopen_attempted: bool = False
+        self._reopening: bool = False
         self._silence_arr = np.zeros((1, SAMPLES_PER_FRAME * TARGET_CHANNELS), dtype=np.int16)
 
     @property
     def available(self) -> bool:
-        if self._available_cached is None:
+        if not self._available_cached:
             self._available_cached = _probe_wasapi_loopback_available()
-        return self._available_cached
+        return bool(self._available_cached)
 
     @property
     def enabled(self) -> bool:
@@ -105,6 +108,9 @@ class WasapiLoopbackAudioTrack(MediaStreamTrack):
             if want == self._enabled:
                 return self._enabled
             if want:
+                # Re-probe device availability whenever enabling (do not stick on cached False)
+                self._available_cached = None
+                self._reopen_attempted = False
                 started = self._start_stream_locked()
                 self._enabled = started
                 self._pcm_buf.clear()
@@ -118,11 +124,15 @@ class WasapiLoopbackAudioTrack(MediaStreamTrack):
         if pyaudio is None:
             return False
         self._stop_stream_locked()
+        pa = None
+        stream = None
         try:
             pa = pyaudio.PyAudio()
             dev = pa.get_default_wasapi_loopback()
             if not dev:
                 pa.terminate()
+                pa = None
+                self._available_cached = False
                 return False
 
             channels = max(1, int(dev.get("maxInputChannels", 2)))
@@ -151,10 +161,40 @@ class WasapiLoopbackAudioTrack(MediaStreamTrack):
             self._pa = pa
             self._stream = stream
             self._available_cached = True
+            self._last_callback_at = time.monotonic()
             return True
         except Exception:
+            if stream is not None:
+                try:
+                    if stream.is_active():
+                        stream.stop_stream()
+                except Exception:
+                    pass
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+            if pa is not None:
+                try:
+                    pa.terminate()
+                except Exception:
+                    pass
             self._stop_stream_locked()
+            self._available_cached = False
             return False
+
+    def _reopen_stream_safe(self) -> None:
+        with self._lock:
+            if self._closed or not self._enabled:
+                self._reopening = False
+                return
+            try:
+                started = self._start_stream_locked()
+                if started:
+                    self._pcm_buf.clear()
+                    self._last_callback_at = time.monotonic()
+            finally:
+                self._reopening = False
 
     def _stop_stream_locked(self) -> None:
         stream = self._stream
@@ -181,6 +221,8 @@ class WasapiLoopbackAudioTrack(MediaStreamTrack):
     def _on_audio_callback(self, in_data: bytes, frame_count: int, _time_info, _status):
         if self._closed or not self._enabled or not in_data:
             return (None, pyaudio.paContinue if pyaudio else 0)
+        self._last_callback_at = time.monotonic()
+        self._reopen_attempted = False
         try:
             raw = np.frombuffer(in_data, dtype=np.int16)
             channels = self._src_channels
@@ -245,11 +287,24 @@ class WasapiLoopbackAudioTrack(MediaStreamTrack):
             self._next_frame_at = time.perf_counter()
 
         chunk: Optional[bytes] = None
+        need_reopen = False
         if self._enabled:
             with self._lock:
                 if len(self._pcm_buf) >= BYTES_PER_FRAME:
                     chunk = bytes(self._pcm_buf[:BYTES_PER_FRAME])
                     del self._pcm_buf[:BYTES_PER_FRAME]
+                elif (
+                    not self._reopen_attempted
+                    and not self._reopening
+                    and self._last_callback_at > 0.0
+                    and (time.monotonic() - self._last_callback_at) > 2.0
+                ):
+                    self._reopen_attempted = True
+                    self._reopening = True
+                    need_reopen = True
+
+        if need_reopen:
+            asyncio.create_task(asyncio.to_thread(self._reopen_stream_safe))
 
         if chunk is not None:
             arr = np.frombuffer(chunk, dtype=np.int16).reshape(1, SAMPLES_PER_FRAME * TARGET_CHANNELS)

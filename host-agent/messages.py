@@ -1,6 +1,6 @@
 """
 Centralized ISO/IEC 25010 & ISO 9241-110 Compliant Microcopy Module
-TouchDesk Host Agent v1.2.2
+TouchDesk Host Agent v1.2.3
 
 Standards enforced:
 - Self-Descriptiveness: Consistent formal technical Thai/English vocabulary; verb-led action buttons.
@@ -8,7 +8,7 @@ Standards enforced:
 - Consistency: Formal, concise, neutral register; zero informal particles and zero exclamation marks.
 """
 
-APP_VERSION = "1.2.2"
+APP_VERSION = "1.2.3"
 
 
 def format_iso_error(event: str, cause: str, action: str) -> str:
@@ -41,6 +41,7 @@ MESSAGES = {
         "check_update": "ตรวจสอบการอัปเดต",
         "checking_update": "กำลังตรวจสอบ...",
         "updating": "กำลังอัปเดต...",
+        "update_available_badge": "พบอัปเดต v{version}",
         "minimize_tray": "ย่อเก็บในถาดระบบ",
         "quit": "ปิดโปรแกรม",
         "resolution_prefix": "ปรับความละเอียด: {mode}",
@@ -137,6 +138,16 @@ MESSAGES = {
             "การเชื่อมต่ออินเทอร์เน็ตอาจขัดข้องระหว่างการดาวน์โหลดหรือสิทธิ์การเขียนไฟล์ถูกจำกัด",
             "กรุณาตรวจสอบสัญญาณอินเทอร์เน็ตและพื้นที่จัดเก็บข้อมูลแล้วลองตรวจสอบการอัปเดตใหม่อีกครั้ง",
         ),
+        "update_checksum_failed": format_iso_error(
+            "ไม่สามารถตรวจสอบความถูกต้องของไฟล์อัปเดตได้",
+            "ค่าตรวจสอบความสมบูรณ์ SHA-256 ของไฟล์ไม่ตรงกับข้อมูลจาก GitHub Releases หรือไฟล์ไม่สมบูรณ์",
+            "กรุณาลองตรวจสอบการอัปเดตใหม่อีกครั้งหรือดาวน์โหลดไฟล์ติดตั้งใหม่จากหน้า GitHub Releases โดยตรง",
+        ),
+        "auth_nonce_invalid": format_iso_error(
+            "การยืนยันตัวตนไม่ผ่านเงื่อนไขความปลอดภัยของเซสชัน",
+            "รหัสท้าทายชั่วคราว (Auth Nonce) หมดอายุ ถูกใช้งานไปแล้ว หรือไม่ได้รับการเข้ารหัสตามมาตรฐานที่กำหนด",
+            "กรุณารีเฟรชหน้าเว็บไคลเอนต์แล้วเชื่อมต่อใหม่อีกครั้งเพื่อรับรหัสท้าทายชุดใหม่",
+        ),
         "update_dev_mode": format_iso_error(
             "ไม่สามารถติดตั้งการอัปเดตอัตโนมัติได้ในโหมดนักพัฒนา",
             "โปรแกรมกำลังทำงานจากไฟล์ซอร์สโค้ด Python แทนไฟล์ปฏิบัติการแบบสแตนด์อโลน (.exe)",
@@ -164,8 +175,8 @@ MESSAGES = {
         ),
         "rate_limited": format_iso_error(
             "ระงับการยืนยันตัวตนชั่วคราวเพื่อป้องกันการสุ่มรหัสผ่าน",
-            "มีการยืนยันตัวตนไม่สำเร็จครบ 5 ครั้งภายในระยะเวลา 60 วินาที",
-            "กรุณารอ 30 วินาทีและตรวจสอบรหัสผ่านปัจจุบันบนหน้าต่าง TouchDesk Host ก่อนเชื่อมต่อใหม่อีกครั้ง",
+            "มีการยืนยันตัวตนไม่สำเร็จเกินจำนวนครั้งที่กำหนดภายในระยะเวลา 60 วินาที",
+            "กรุณารอ 60 วินาทีและตรวจสอบรหัสผ่านปัจจุบันบนหน้าต่าง TouchDesk Host ก่อนเชื่อมต่อใหม่อีกครั้ง",
         ),
         "whitelist_blocked": format_iso_error(
             "ปฏิเสธการเชื่อมต่อเนื่องจากอุปกรณ์ไคลเอนต์ไม่อยู่ในรายการที่อนุญาต",

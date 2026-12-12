@@ -1,6 +1,6 @@
 /**
  * Centralized ISO/IEC 25010 & ISO 9241-110 Compliant Microcopy Module
- * TouchDesk Web Client v1.2.1
+ * TouchDesk Web Client v1.2.3
  *
  * Standards enforced:
  * - Self-Descriptiveness: Consistent formal technical Thai/English vocabulary; verb-led action buttons.
@@ -8,10 +8,10 @@
  * - Consistency: Formal, concise, neutral register; zero informal particles and zero exclamation marks.
  */
 
-export const APP_VERSION = '1.2.1' as const;
+export const APP_VERSION = '1.2.3' as const;
 
 export const HOST_DOWNLOAD_URL =
-  'https://github.com/kaolatex/rustdesk-web-touch/releases/download/v1.2.1/TouchDesk-Host-v1.2.1-Win64.exe' as const;
+  'https://github.com/kaolatex/rustdesk-web-touch/releases/latest/download/TouchDesk-Host-Win64.exe' as const;
 
 export const SANDBOX_PATH = '/sandbox' as const;
 
@@ -86,11 +86,11 @@ export const MESSAGES = {
     hostInstallSubtitle:
       'ดำเนินการตามขั้นตอนต่อไปนี้เพื่อเตรียมเครื่องปลายทางให้พร้อมรับการเชื่อมต่อ',
     hostInstallSteps: [
-      '1. ดาวน์โหลดไฟล์ TouchDesk-Host-v1.2.1-Win64.exe ลงบนเครื่อง Windows ปลายทาง',
+      '1. ดาวน์โหลดไฟล์ TouchDesk-Host-Win64.exe (v1.2.3) ลงบนเครื่อง Windows ปลายทาง',
       '2. เปิดโปรแกรม TouchDesk Host เพื่อสร้างรหัสประจำเครื่องและรหัสผ่านสำหรับเชื่อมต่อ',
       '3. นำรหัสประจำเครื่องและรหัสผ่านมากรอกในแบบฟอร์มด้านบนแล้วเลือก เชื่อมต่อระยะไกล',
     ] as readonly string[],
-    downloadHostButton: 'ดาวน์โหลด TouchDesk Host v1.2.1',
+    downloadHostButton: 'ดาวน์โหลด TouchDesk Host v1.2.3',
     footerP2p: 'WebRTC P2P UDP ความหน่วงต่ำ',
     footerPlatform: 'รองรับ iPadOS และอุปกรณ์หน้าจอสัมผัส',
     footerSandboxLink: 'เครื่องมือนักพัฒนา: โหมดจำลองการควบคุม',
@@ -341,7 +341,7 @@ export const MESSAGES = {
     securitySubtitle:
       'คลิกตำแหน่งใดก็ได้หรือกดปุ่ม Esc เพื่อกลับสู่เดสก์ท็อปจำลอง',
     instructions: [
-      'โหมดจำลองการควบคุมระยะไกล TouchDesk v1.2.1',
+      'โหมดจำลองการควบคุมระยะไกล TouchDesk v1.2.3',
       '--------------------------------------------------',
       'ใช้สำหรับตรวจสอบท่าทางสัมผัสและแป้นพิมพ์ก่อนเชื่อมต่อจริง:',
       '• ลาก 1 นิ้ว: เลื่อนตำแหน่งตัวชี้เมาส์ในโหมดแทร็กแพด',
@@ -446,6 +446,26 @@ export const MESSAGES = {
       'ไม่สามารถเปิดใช้งานโหมดซ่อนหน้าจอเครื่องปลายทางได้',
       'ระบบปฏิบัติการ Windows บนเครื่องปลายทางอาจไม่รองรับโหมดซ่อนหน้าจอหรือโปรแกรมขาดสิทธิ์การแสดงผล',
       'กรุณาตรวจสอบว่าเครื่องปลายทางใช้ Windows 10 เวอร์ชัน 2004 ขึ้นไปและเรียกใช้งาน TouchDesk Host ด้วยสิทธิ์ที่เหมาะสม'
+    ),
+    hostInputLockFailed: formatIsoError(
+      'ไม่สามารถเปลี่ยนสถานะการล็อกเมาส์และแป้นพิมพ์เครื่องปลายทางได้',
+      'โปรแกรม TouchDesk Host บนเครื่องปลายทางอาจขาดสิทธิ์ระบบที่จำเป็น',
+      'กรุณาตรวจสอบสิทธิ์การทำงานของ TouchDesk Host บนเครื่องเป้าหมายแล้วลองใหม่อีกครั้ง'
+    ),
+    fileTooLargeMobile: formatIsoError(
+      'ไม่สามารถดาวน์โหลดไฟล์ที่มีขนาดใหญ่เกิน 250 MB บนอุปกรณ์พกพาได้',
+      'หน่วยความจำของเบราว์เซอร์บนอุปกรณ์พกพามีข้อจำกัดสำหรับการจัดเก็บไฟล์ขนาดใหญ่',
+      'กรุณาดาวน์โหลดไฟล์นี้บนคอมพิวเตอร์ตั้งโต๊ะหรือแบ่งไฟล์ให้มีขนาดเล็กกว่า 250 MB'
+    ),
+    clipboardImageTooLarge: formatIsoError(
+      'ไม่สามารถส่งรูปภาพคลิปบอร์ดที่มีขนาดใหญ่เกินกำหนดได้',
+      'ขนาดข้อมูลรูปภาพหลังแปลงเกินขีดจำกัด 6 MB ของช่องทางข้อมูล',
+      'กรุณาลดขนาดรูปภาพหรือใช้หน้าต่างจัดการและโอนย้ายไฟล์แทน'
+    ),
+    clipboardImagePickerFallback: formatIsoError(
+      'ไม่สามารถอ่านรูปภาพจากคลิปบอร์ดของเบราว์เซอร์ได้โดยอัตโนมัติ',
+      'เบราว์เซอร์จำกัดสิทธิ์การอ่านคลิปบอร์ดรูปภาพ',
+      'กรุณาแตะปุ่มส่งรูปภาพอีกครั้งเพื่อเลือกไฟล์รูปภาพจากอุปกรณ์โดยตรง'
     ),
   },
 } as const;

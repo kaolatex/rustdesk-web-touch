@@ -34,8 +34,10 @@ import {
 } from '../utils/storage';
 import { MESSAGES } from '../i18n/messages';
 
-const MAX_RECONNECT_ATTEMPTS = 3;
-const RECONNECT_BACKOFF_MS = 1200;
+const RECONNECT_BACKOFF_SCHEDULE_MS = [1000, 2000, 4000, 8000, 14000] as const;
+const MAX_RECONNECT_ATTEMPTS = RECONNECT_BACKOFF_SCHEDULE_MS.length;
+const CLIPBOARD_IMAGE_MAX_EDGE = 1920;
+const BLOB_REVOKE_DELAY_MS = 300_000;
 
 interface RemoteSessionProps {
   params: ConnectionParams;
@@ -52,21 +54,22 @@ function readViewportMetrics(): ViewportMetrics {
   const vv = window.visualViewport;
   const height = Math.round(vv?.height ?? window.innerHeight);
   const offsetTop = Math.round(vv?.offsetTop ?? 0);
-  const keyboardInset = Math.max(0, Math.round(window.innerHeight - height));
+  const isPinchZoomed = typeof vv?.scale === 'number' && vv.scale > 1.05;
+  const keyboardInset = isPinchZoomed
+    ? 0
+    : Math.max(0, Math.round(window.innerHeight - height));
   return { height, offsetTop, keyboardInset };
 }
 
-async function blobToPngBase64(blob: Blob): Promise<string> {
-  if (blob.type === 'image/png') {
-    const dataUrl = await new Promise<string>((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(String(reader.result ?? ''));
-      reader.onerror = () => reject(new Error('read failed'));
-      reader.readAsDataURL(blob);
-    });
-    return dataUrl.replace(/^data:image\/png;base64,/, '');
-  }
+function isIosOrIpadSafari(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  return (
+    /iPad|iPhone|iPod/i.test(navigator.userAgent || '') ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
+  );
+}
 
+async function blobToPngBase64(blob: Blob): Promise<string> {
   const bitmapUrl = URL.createObjectURL(blob);
   try {
     const img = await new Promise<HTMLImageElement>((resolve, reject) => {
@@ -75,12 +78,30 @@ async function blobToPngBase64(blob: Blob): Promise<string> {
       el.onerror = () => reject(new Error('decode failed'));
       el.src = bitmapUrl;
     });
+    const origW = img.naturalWidth || img.width;
+    const origH = img.naturalHeight || img.height;
+    const maxDim = Math.max(origW, origH, 1);
+
+    // Keep compact PNG directly if already within 1920px on longest edge
+    if (blob.type === 'image/png' && maxDim <= CLIPBOARD_IMAGE_MAX_EDGE) {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result ?? ''));
+        reader.onerror = () => reject(new Error('read failed'));
+        reader.readAsDataURL(blob);
+      });
+      return dataUrl.replace(/^data:image\/png;base64,/, '');
+    }
+
+    const scale = Math.min(1, CLIPBOARD_IMAGE_MAX_EDGE / maxDim);
+    const targetW = Math.max(1, Math.round(origW * scale));
+    const targetH = Math.max(1, Math.round(origH * scale));
     const canvas = document.createElement('canvas');
-    canvas.width = img.naturalWidth || img.width;
-    canvas.height = img.naturalHeight || img.height;
+    canvas.width = targetW;
+    canvas.height = targetH;
     const ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('no canvas');
-    ctx.drawImage(img, 0, 0);
+    ctx.drawImage(img, 0, 0, targetW, targetH);
     return canvas.toDataURL('image/png').replace(/^data:image\/png;base64,/, '');
   } finally {
     URL.revokeObjectURL(bitmapUrl);
@@ -128,8 +149,16 @@ export const RemoteSession: React.FC<RemoteSessionProps> = ({
     MESSAGES.session.phases.resolving
   );
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const phaseRef = useRef<ConnectionPhase>(phase);
+  const errorMsgRef = useRef<string | null>(errorMsg);
+  phaseRef.current = phase;
+  errorMsgRef.current = errorMsg;
 
+  const [videoMode, setVideoMode] = useState<'canvas' | 'video'>(
+    params.demoMode ? 'canvas' : 'video'
+  );
   const [mouseMode, setMouseMode] = useState<MouseMode>('trackpad');
+  const [touchActive, setTouchActive] = useState(false);
   const [fitMode, setFitMode] = useState<FitMode>('contain');
   const [resolutionMode, setResolutionMode] = useState<ResolutionMode>('auto');
   const [nativeKbActive, setNativeKbActive] = useState(false);
@@ -137,12 +166,17 @@ export const RemoteSession: React.FC<RemoteSessionProps> = ({
   const [topbarCollapsed, setTopbarCollapsed] = useState(false);
   const [telemetryOpen, setTelemetryOpen] = useState(false);
 
-  // v1.2.1 Parity Control States
+  // v1.2.3 Parity Control States (confirmed by Host replies)
   const [audioEnabled, setAudioEnabled] = useState(false);
   const [qualityPreset, setQualityPreset] = useState<QualityPreset>('balanced');
   const [privacyCurtain, setPrivacyCurtain] = useState(false);
   const [hostInputLocked, setHostInputLocked] = useState(false);
   const [securityControlsOpen, setSecurityControlsOpen] = useState(false);
+  const pendingAudioToastRef = useRef(false);
+  const pendingCurtainToastRef = useRef(false);
+  const pendingInputLockToastRef = useRef(false);
+  const preferImagePickerRef = useRef(false);
+  const activeTransferIdsRef = useRef<Set<string>>(new Set());
 
   const [fileManagerOpen, setFileManagerOpen] = useState(false);
   const [fileList, setFileList] = useState<FileListResult | null>(null);
@@ -242,7 +276,11 @@ export const RemoteSession: React.FC<RemoteSessionProps> = ({
       );
 
       clearReconnectTimer();
-      const delay = immediate ? 0 : RECONNECT_BACKOFF_MS;
+      const delay = immediate
+        ? 0
+        : RECONNECT_BACKOFF_SCHEDULE_MS[
+            Math.min(attempt - 1, RECONNECT_BACKOFF_SCHEDULE_MS.length - 1)
+          ];
       reconnectTimerRef.current = window.setTimeout(() => {
         reconnectTimerRef.current = null;
         if (manualDisconnectRef.current) return;
@@ -282,7 +320,7 @@ export const RemoteSession: React.FC<RemoteSessionProps> = ({
     setCursorNormY((prev) => (Math.abs(prev - normY) > 0.015 ? normY : prev));
   }, []);
 
-  const autoPanY =
+  const computedAutoPanY =
     keyboardActive && cursorNormY > 0.5
       ? Math.round(
           Math.min(
@@ -291,12 +329,26 @@ export const RemoteSession: React.FC<RemoteSessionProps> = ({
           )
         )
       : 0;
+  const lastAutoPanYRef = useRef(0);
+  const isDirectTouchFrozen = mouseMode === 'direct' && touchActive;
+  const autoPanY = isDirectTouchFrozen ? lastAutoPanYRef.current : computedAutoPanY;
+  useEffect(() => {
+    if (!isDirectTouchFrozen) {
+      lastAutoPanYRef.current = computedAutoPanY;
+    }
+  }, [isDirectTouchFrozen, computedAutoPanY]);
 
-  // Screen Wake Lock lifecycle
+  // Screen Wake Lock lifecycle (preserve WakeLock across transient reconnect backoff retries)
   useEffect(() => {
     if (phase === 'connected') {
       void acquireWakeLock();
-    } else if (phase === 'error') {
+    } else if (
+      phase === 'error' &&
+      !(
+        reconnectAttemptRef.current > 0 &&
+        reconnectAttemptRef.current < RECONNECT_BACKOFF_SCHEDULE_MS.length
+      )
+    ) {
       releaseWakeLock();
     }
   }, [phase, acquireWakeLock, releaseWakeLock]);
@@ -314,6 +366,14 @@ export const RemoteSession: React.FC<RemoteSessionProps> = ({
           setErrorMsg(null);
           setPhase('connected');
           if (detail) setStatusDetail(detail);
+          return;
+        }
+        // Suppress transient 'error' phase flash & WakeLock drop while exponential backoff retries remain
+        if (
+          nextPhase === 'error' &&
+          reconnectAttemptRef.current > 0 &&
+          reconnectAttemptRef.current < RECONNECT_BACKOFF_SCHEDULE_MS.length
+        ) {
           return;
         }
         // Keep non-blocking reconnecting indicator while silent retries are underway
@@ -335,6 +395,9 @@ export const RemoteSession: React.FC<RemoteSessionProps> = ({
       },
       onStatsUpdate: (nextStats) => {
         setStats(nextStats);
+      },
+      onVideoModeChange: (mode) => {
+        setVideoMode(mode);
       },
       onError: (msg) => {
         // Retry silently if we are in an auto-reconnect cycle and error is not a definitive auth failure
@@ -363,15 +426,64 @@ export const RemoteSession: React.FC<RemoteSessionProps> = ({
         }
       },
       onControlStateChange: (ctrl) => {
-        if (typeof ctrl.audioEnabled === 'boolean') {
+        if (ctrl.source === 'audio') {
+          const shouldToast = pendingAudioToastRef.current;
+          pendingAudioToastRef.current = false;
+          if (ctrl.ok === false) {
+            setAudioEnabled(false);
+            showToast(MESSAGES.errors.audioBlocked);
+          } else if (typeof ctrl.audioEnabled === 'boolean') {
+            setAudioEnabled(ctrl.audioEnabled);
+            if (shouldToast) {
+              showToast(
+                ctrl.audioEnabled ? MESSAGES.telemetry.audioOn : MESSAGES.telemetry.audioOff
+              );
+            }
+          }
+        } else if (typeof ctrl.audioEnabled === 'boolean') {
           setAudioEnabled(ctrl.audioEnabled);
         }
-        if (typeof ctrl.privacyCurtain === 'boolean') {
+
+        if (ctrl.source === 'privacy_curtain') {
+          const shouldToast = pendingCurtainToastRef.current;
+          pendingCurtainToastRef.current = false;
+          if (ctrl.ok === false) {
+            setPrivacyCurtain(false);
+            showToast(MESSAGES.errors.privacyCurtainFailed);
+          } else if (typeof ctrl.privacyCurtain === 'boolean') {
+            setPrivacyCurtain(ctrl.privacyCurtain);
+            if (shouldToast) {
+              showToast(
+                ctrl.privacyCurtain
+                  ? MESSAGES.controls.privacyCurtainEnabledToast
+                  : MESSAGES.controls.privacyCurtainDisabledToast
+              );
+            }
+          }
+        } else if (typeof ctrl.privacyCurtain === 'boolean') {
           setPrivacyCurtain(ctrl.privacyCurtain);
         }
-        if (typeof ctrl.hostInputLocked === 'boolean') {
+
+        if (ctrl.source === 'host_input_lock') {
+          const shouldToast = pendingInputLockToastRef.current;
+          pendingInputLockToastRef.current = false;
+          if (ctrl.ok === false) {
+            setHostInputLocked(false);
+            showToast(MESSAGES.errors.hostInputLockFailed);
+          } else if (typeof ctrl.hostInputLocked === 'boolean') {
+            setHostInputLocked(ctrl.hostInputLocked);
+            if (shouldToast) {
+              showToast(
+                ctrl.hostInputLocked
+                  ? MESSAGES.controls.hostInputLockedToast
+                  : MESSAGES.controls.hostInputUnlockedToast
+              );
+            }
+          }
+        } else if (typeof ctrl.hostInputLocked === 'boolean') {
           setHostInputLocked(ctrl.hostInputLocked);
         }
+
         if (ctrl.qualityPreset) {
           setQualityPreset(ctrl.qualityPreset);
         }
@@ -425,10 +537,11 @@ export const RemoteSession: React.FC<RemoteSessionProps> = ({
         setFileLoading(false);
       },
       onFileProgress: (prog) => {
-        setTransfers((prev) => {
-          const idx = prev.findIndex((p) => p.transferId === prog.transferId);
-          const wasActive = idx >= 0 ? prev[idx].status === 'active' : true;
-          if (prog.status === 'done' && wasActive) {
+        if (prog.status === 'active') {
+          activeTransferIdsRef.current.add(prog.transferId);
+        } else if (prog.status === 'done') {
+          const wasActive = activeTransferIdsRef.current.delete(prog.transferId);
+          if (wasActive) {
             showToast(
               prog.direction === 'upload'
                 ? MESSAGES.files.uploadComplete
@@ -438,6 +551,12 @@ export const RemoteSession: React.FC<RemoteSessionProps> = ({
               clientRef.current?.requestFileList(filePathRef.current);
             }
           }
+        } else {
+          activeTransferIdsRef.current.delete(prog.transferId);
+        }
+
+        setTransfers((prev) => {
+          const idx = prev.findIndex((p) => p.transferId === prog.transferId);
           if (idx >= 0) {
             const copy = [...prev];
             copy[idx] = prog;
@@ -469,7 +588,7 @@ export const RemoteSession: React.FC<RemoteSessionProps> = ({
     };
   }, [params, clearReconnectTimer, releaseWakeLock, scheduleSilentReconnect, showToast]);
 
-  // Silent Auto-Reconnect & Keyframe Refresh on iOS/Browser Tab Return
+  // Silent Auto-Reconnect, Keyframe/Audio Refresh on iOS/Browser Tab Return & Network Online Handoff
   useEffect(() => {
     const handleReturnToForeground = () => {
       if (document.visibilityState === 'hidden') return;
@@ -480,8 +599,31 @@ export const RemoteSession: React.FC<RemoteSessionProps> = ({
 
       if (client.isConnected()) {
         void acquireWakeLock();
-        client.requestKeyframe();
-      } else if (!params.demoMode) {
+        client.resumeOnForeground();
+        return;
+      }
+
+      if (params.demoMode) return;
+      // Do not clobber an active connection attempt or retry a non-retryable auth failure
+      if (
+        phaseRef.current === 'resolving' ||
+        phaseRef.current === 'authenticating' ||
+        phaseRef.current === 'waiting_approval'
+      ) {
+        return;
+      }
+      if (isNonRetryableAuthError(errorMsgRef.current)) return;
+
+      reconnectAttemptRef.current = 0;
+      scheduleSilentReconnect(true);
+    };
+
+    const handleNetworkOnline = () => {
+      if (manualDisconnectRef.current || params.demoMode) return;
+      if (
+        phaseRef.current === 'reconnecting' ||
+        (phaseRef.current === 'error' && !isNonRetryableAuthError(errorMsgRef.current))
+      ) {
         reconnectAttemptRef.current = 0;
         scheduleSilentReconnect(true);
       }
@@ -489,9 +631,11 @@ export const RemoteSession: React.FC<RemoteSessionProps> = ({
 
     document.addEventListener('visibilitychange', handleReturnToForeground);
     window.addEventListener('pageshow', handleReturnToForeground);
+    window.addEventListener('online', handleNetworkOnline);
     return () => {
       document.removeEventListener('visibilitychange', handleReturnToForeground);
       window.removeEventListener('pageshow', handleReturnToForeground);
+      window.removeEventListener('online', handleNetworkOnline);
     };
   }, [params.demoMode, acquireWakeLock, scheduleSilentReconnect]);
 
@@ -547,27 +691,43 @@ export const RemoteSession: React.FC<RemoteSessionProps> = ({
     clientRef.current?.sendKey(packet);
   }, []);
 
-  // Forward physical desktop/Bluetooth keyboard events when native hidden input isn't focused
+  // Forward physical desktop/Bluetooth keyboard events (keydown + keyup) when native hidden input isn't focused
   useEffect(() => {
-    const onGlobalKeyDown = (e: KeyboardEvent) => {
+    const keyMap: Record<string, string> = {
+      Enter: 'Return',
+      ArrowUp: 'UpArrow',
+      ArrowDown: 'DownArrow',
+      ArrowLeft: 'LeftArrow',
+      ArrowRight: 'RightArrow',
+      ' ': 'Space',
+    };
+    const preventDefaultKeys = new Set([
+      ' ',
+      'Tab',
+      'ArrowUp',
+      'ArrowDown',
+      'ArrowLeft',
+      'ArrowRight',
+      'Backspace',
+      'Escape',
+    ]);
+
+    const handleGlobalKey = (e: KeyboardEvent, down: boolean) => {
       if (phase !== 'connected') return;
       if (fileManagerOpen || clipboardImagePreview) return;
       if (nativeKbRef.current?.isFocused()) return;
+      if (e.isComposing || e.key === 'Process') return;
 
-      const keyMap: Record<string, string> = {
-        Enter: 'Return',
-        ArrowUp: 'UpArrow',
-        ArrowDown: 'DownArrow',
-        ArrowLeft: 'LeftArrow',
-        ArrowRight: 'RightArrow',
-        ' ': 'Space',
-      };
+      if (preventDefaultKeys.has(e.key)) {
+        e.preventDefault();
+      }
+
       const mapped = keyMap[e.key] ?? e.key;
       clientRef.current?.sendKey({
         type: 'key',
         key: mapped,
         code: e.code,
-        down: true,
+        down,
         modifiers: [
           ...(e.ctrlKey ? (['Control'] as const) : []),
           ...(e.altKey ? (['Alt'] as const) : []),
@@ -577,20 +737,25 @@ export const RemoteSession: React.FC<RemoteSessionProps> = ({
       });
     };
 
+    const onGlobalKeyDown = (e: KeyboardEvent) => handleGlobalKey(e, true);
+    const onGlobalKeyUp = (e: KeyboardEvent) => handleGlobalKey(e, false);
+
     window.addEventListener('keydown', onGlobalKeyDown);
-    return () => window.removeEventListener('keydown', onGlobalKeyDown);
+    window.addEventListener('keyup', onGlobalKeyUp);
+    return () => {
+      window.removeEventListener('keydown', onGlobalKeyDown);
+      window.removeEventListener('keyup', onGlobalKeyUp);
+    };
   }, [phase, fileManagerOpen, clipboardImagePreview]);
 
   const handleToggleMouseMode = () => {
-    setMouseMode((prev) => {
-      const next = prev === 'trackpad' ? 'direct' : 'trackpad';
-      showToast(
-        next === 'trackpad'
-          ? MESSAGES.session.modes.trackpadActive
-          : MESSAGES.session.modes.directTouchActive
-      );
-      return next;
-    });
+    const next: MouseMode = mouseMode === 'trackpad' ? 'direct' : 'trackpad';
+    setMouseMode(next);
+    showToast(
+      next === 'trackpad'
+        ? MESSAGES.session.modes.trackpadActive
+        : MESSAGES.session.modes.directTouchActive
+    );
   };
 
   const handleToggleNativeKeyboard = () => {
@@ -602,32 +767,28 @@ export const RemoteSession: React.FC<RemoteSessionProps> = ({
   };
 
   const handleCycleFitMode = () => {
-    setFitMode((prev) => {
-      const next: FitMode =
-        prev === 'contain' ? 'cover' : prev === 'cover' ? 'native' : 'contain';
-      showToast(
-        next === 'contain'
-          ? MESSAGES.session.modes.fitContain
-          : next === 'cover'
-          ? MESSAGES.session.modes.fitCover
-          : MESSAGES.session.modes.fitNative
-      );
-      return next;
-    });
+    const next: FitMode =
+      fitMode === 'contain' ? 'cover' : fitMode === 'cover' ? 'native' : 'contain';
+    setFitMode(next);
+    showToast(
+      next === 'contain'
+        ? MESSAGES.session.modes.fitContain
+        : next === 'cover'
+        ? MESSAGES.session.modes.fitCover
+        : MESSAGES.session.modes.fitNative
+    );
   };
 
   const handleCycleResolution = () => {
     const order: ResolutionMode[] = ['auto', '1080p', '720p', '540p'];
-    setResolutionMode((prev) => {
-      const next = order[(order.indexOf(prev) + 1) % order.length];
-      clientRef.current?.setResolution(next);
-      showToast(
-        next === 'auto'
-          ? MESSAGES.session.modes.resolutionAuto
-          : MESSAGES.session.modes.resolutionFixed(next)
-      );
-      return next;
-    });
+    const next = order[(order.indexOf(resolutionMode) + 1) % order.length];
+    setResolutionMode(next);
+    clientRef.current?.setResolution(next);
+    showToast(
+      next === 'auto'
+        ? MESSAGES.session.modes.resolutionAuto
+        : MESSAGES.session.modes.resolutionFixed(next)
+    );
   };
 
   const handleSwitchDisplay = () => {
@@ -638,28 +799,28 @@ export const RemoteSession: React.FC<RemoteSessionProps> = ({
     showToast(MESSAGES.session.modes.displaySwitched(nextIdx, count));
   };
 
-  const handleToggleAudio = async () => {
+  const handleToggleAudio = () => {
+    if (params.demoMode) return;
     const target = !audioEnabled;
-    const ok = await clientRef.current?.setAudioEnabled(target);
-    if (target && !ok) {
-      setAudioEnabled(false);
-      showToast(MESSAGES.errors.audioBlocked);
-      return;
+    // Synchronously unlock iPadOS/WebKit audio gesture inside click handler BEFORE any await
+    if (target && audioRef.current) {
+      audioRef.current.muted = false;
+      audioRef.current.play().catch(() => {
+        // Autoplay/srcObject confirmation handled by client.setAudioEnabled + Host audio_state
+      });
     }
-    setAudioEnabled(Boolean(ok));
-    showToast(ok ? MESSAGES.telemetry.audioOn : MESSAGES.telemetry.audioOff);
+    pendingAudioToastRef.current = true;
+    void clientRef.current?.setAudioEnabled(target);
   };
 
   const handleToggleFileManager = () => {
     setSecurityControlsOpen(false);
-    setFileManagerOpen((prev) => {
-      const next = !prev;
-      if (next && !params.demoMode) {
-        setFileLoading(true);
-        clientRef.current?.requestFileList(filePathRef.current);
-      }
-      return next;
-    });
+    const next = !fileManagerOpen;
+    setFileManagerOpen(next);
+    if (next && !params.demoMode) {
+      setFileLoading(true);
+      clientRef.current?.requestFileList(filePathRef.current);
+    }
   };
 
   const handleToggleSecurityControls = () => {
@@ -706,25 +867,19 @@ export const RemoteSession: React.FC<RemoteSessionProps> = ({
   };
 
   const handleTogglePrivacyCurtain = () => {
+    if (params.demoMode) return;
     const next = !privacyCurtain;
-    setPrivacyCurtain(next);
+    // Wait for Host privacy_curtain_state (ok: true) before confirming state and showing toast
+    pendingCurtainToastRef.current = true;
     clientRef.current?.setPrivacyCurtain(next);
-    showToast(
-      next
-        ? MESSAGES.controls.privacyCurtainEnabledToast
-        : MESSAGES.controls.privacyCurtainDisabledToast
-    );
   };
 
   const handleToggleHostInputLock = () => {
+    if (params.demoMode) return;
     const next = !hostInputLocked;
-    setHostInputLocked(next);
+    // Wait for Host host_input_lock_state (ok: true) before confirming state and showing toast
+    pendingInputLockToastRef.current = true;
     clientRef.current?.setHostInputLock(next);
-    showToast(
-      next
-        ? MESSAGES.controls.hostInputLockedToast
-        : MESSAGES.controls.hostInputUnlockedToast
-    );
   };
 
   const handleRemoteAction = (action: RemoteSystemAction) => {
@@ -760,9 +915,16 @@ export const RemoteSession: React.FC<RemoteSessionProps> = ({
     }
   };
 
-  const handleSendClipboardImage = async () => {
-    try {
-      if (navigator.clipboard?.read) {
+  const handleSendClipboardImage = () => {
+    // Synchronously trigger file picker inside user gesture when clipboard.read() is missing or previously blocked
+    if (!navigator.clipboard?.read || preferImagePickerRef.current) {
+      preferImagePickerRef.current = false;
+      imageFileInputRef.current?.click();
+      return;
+    }
+
+    void (async () => {
+      try {
         const items = await navigator.clipboard.read();
         for (const item of items) {
           const imgType = item.types.find((t) => t.startsWith('image/'));
@@ -770,17 +932,26 @@ export const RemoteSession: React.FC<RemoteSessionProps> = ({
             const blob = await item.getType(imgType);
             const pngBase64 = await blobToPngBase64(blob);
             if (pngBase64) {
-              clientRef.current?.sendClipboardImageToHost(pngBase64);
-              showToast(MESSAGES.clipboard.sentImageToHost);
+              const sent = await clientRef.current?.sendClipboardImageToHost(pngBase64);
+              if (sent) {
+                showToast(MESSAGES.clipboard.sentImageToHost);
+              }
               return;
             }
           }
         }
+      } catch {
+        // Clipboard read rejected (common on iOS Safari without explicit Paste grant)
       }
-    } catch {
-      // Fall back to image picker on restricted iOS Safari clipboard read
-    }
-    imageFileInputRef.current?.click();
+
+      if (isIosOrIpadSafari()) {
+        // Safari blocks programmatic .click() after await; arm immediate picker on next tap
+        preferImagePickerRef.current = true;
+        showToast(MESSAGES.errors.clipboardImagePickerFallback);
+      } else {
+        imageFileInputRef.current?.click();
+      }
+    })();
   };
 
   const handleImageFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -790,8 +961,10 @@ export const RemoteSession: React.FC<RemoteSessionProps> = ({
     try {
       const pngBase64 = await blobToPngBase64(file);
       if (pngBase64) {
-        clientRef.current?.sendClipboardImageToHost(pngBase64);
-        showToast(MESSAGES.clipboard.sentImageToHost);
+        const sent = await clientRef.current?.sendClipboardImageToHost(pngBase64);
+        if (sent) {
+          showToast(MESSAGES.clipboard.sentImageToHost);
+        }
       }
     } catch {
       showToast(MESSAGES.errors.clipboardUnavailable);
@@ -812,7 +985,7 @@ export const RemoteSession: React.FC<RemoteSessionProps> = ({
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
-    window.setTimeout(() => URL.revokeObjectURL(url), 10000);
+    window.setTimeout(() => URL.revokeObjectURL(url), BLOB_REVOKE_DELAY_MS);
   };
 
   const isSessionInteractive = phase === 'connected' || phase === 'reconnecting';
@@ -822,8 +995,12 @@ export const RemoteSession: React.FC<RemoteSessionProps> = ({
     phase === 'waiting_approval' ||
     phase === 'error';
 
+  const hasTurnAvailable = Boolean(stats.turnConfigured || params.server.turnUrl?.trim());
   const showRelayRetryButton =
-    phase === 'error' && !params.demoMode && !isNonRetryableAuthError(errorMsg);
+    phase === 'error' &&
+    !params.demoMode &&
+    hasTurnAvailable &&
+    !isNonRetryableAuthError(errorMsg);
   const showWolButton =
     phase === 'error' &&
     !params.demoMode &&
@@ -924,6 +1101,7 @@ export const RemoteSession: React.FC<RemoteSessionProps> = ({
       <TouchSurface
         ref={surfaceRef}
         isDemo={Boolean(params.demoMode)}
+        videoMode={videoMode}
         mouseMode={mouseMode}
         fitMode={fitMode}
         remoteWidth={stats.remoteWidth}
@@ -932,6 +1110,7 @@ export const RemoteSession: React.FC<RemoteSessionProps> = ({
         onCursorMove={handleCursorMove}
         onMousePacket={handleMousePacket}
         onGestureToast={showToast}
+        onTouchActiveChange={setTouchActive}
       />
 
       {/* Hidden Native iPadOS / Android Keyboard Bridge, Virtual Keyboard & Floating Dock */}
@@ -998,12 +1177,12 @@ export const RemoteSession: React.FC<RemoteSessionProps> = ({
             onCycleFitMode={handleCycleFitMode}
             onCycleResolution={handleCycleResolution}
             onToggleTelemetry={() => setTelemetryOpen((v) => !v)}
-            onToggleAudio={() => void handleToggleAudio()}
+            onToggleAudio={handleToggleAudio}
             onToggleFileManager={handleToggleFileManager}
             onToggleSecurityControls={handleToggleSecurityControls}
             onSwitchDisplay={handleSwitchDisplay}
             onSendClipboard={handleSendClipboard}
-            onSendClipboardImage={() => void handleSendClipboardImage()}
+            onSendClipboardImage={handleSendClipboardImage}
             onReceiveClipboard={handleReceiveClipboard}
             onPreserveKeyboard={() => nativeKbRef.current?.focus()}
             onDisconnect={handleManualDisconnect}

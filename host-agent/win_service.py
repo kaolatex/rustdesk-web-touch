@@ -21,6 +21,7 @@ user32 = ctypes.WinDLL("user32", use_last_error=True)
 
 SERVICE_NAME = "TouchDeskService"
 BOOT_TASK_NAME = "TouchDeskHostBoot"
+WORKER_STOP_EVENT_NAME = "Global\\TouchDeskWorkerStop_v1"
 PROGRAM_DATA_DIR = Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData")) / "RustDeskWebTouch"
 INSTALLED_EXE = PROGRAM_DATA_DIR / "TouchDesk-Host.exe"
 
@@ -62,19 +63,57 @@ def switch_to_input_desktop() -> tuple[bool, str]:
         user32.CloseDesktop(h_desk)
 
 
-# ==================== Service Install / Uninstall / Query ====================
-def is_service_running() -> bool:
+# ==================== ACL Hardening & Service Install / Uninstall / Query ====================
+def harden_program_data_acl(target_dir: Path = PROGRAM_DATA_DIR) -> tuple[bool, str]:
+    """
+    Lock down NTFS ACL on ProgramData\\RustDeskWebTouch so ONLY NT AUTHORITY\\SYSTEM
+    and BUILTIN\\Administrators have Full Control (strips BUILTIN\\Users read/write).
+    """
     try:
-        out = subprocess.run(
+        tdir = Path(target_dir)
+        tdir.mkdir(parents=True, exist_ok=True)
+        res = subprocess.run(
+            [
+                "icacls",
+                str(tdir),
+                "/inheritance:r",
+                "/grant:r",
+                "*S-1-5-18:(OI)(CI)F",
+                "*S-1-5-32-544:(OI)(CI)F",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        out = (res.stdout + res.stderr).strip()
+        if res.returncode != 0:
+            return False, out or "icacls failed"
+        return True, out or "ACL hardened (SYSTEM + Administrators only)"
+    except Exception as exc:
+        return False, str(exc)
+
+
+def _query_service_state() -> str:
+    try:
+        res = subprocess.run(
             ["sc", "query", SERVICE_NAME],
             capture_output=True,
             text=True,
             timeout=4,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        ).stdout
-        return "RUNNING" in out
+        )
+        out = (res.stdout or "").upper()
+        for state in ("RUNNING", "START_PENDING", "STOP_PENDING", "STOPPED"):
+            if state in out:
+                return state
+        return ""
     except Exception:
-        return False
+        return ""
+
+
+def is_service_running() -> bool:
+    return _query_service_state() == "RUNNING"
 
 
 def is_service_installed() -> bool:
@@ -172,19 +211,27 @@ def uninstall_boot_task() -> tuple[bool, str]:
 def run_boot_bootstrap() -> None:
     """
     Entry point for Task Scheduler `--boot` trigger (SYSTEM / HIGHEST at ONSTART).
-    Ensures TouchDeskService is installed and running; if SCM start fails, runs
-    the headless console worker directly as a fallback.
+    Ensures TouchDeskService is installed and running; checks RUNNING / START_PENDING
+    and waits up to 12 seconds for RUNNING. NEVER spawns a worker in Session 0.
     """
     try:
         if not is_service_installed():
             install_service()
-        elif not is_service_running():
-            subprocess.run(
-                ["sc", "start", SERVICE_NAME],
-                capture_output=True,
-                timeout=10,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
+        else:
+            state = _query_service_state()
+            if state not in ("RUNNING", "START_PENDING"):
+                subprocess.run(
+                    ["sc", "start", SERVICE_NAME],
+                    capture_output=True,
+                    timeout=10,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+
+        deadline = time.monotonic() + 12.0
+        while time.monotonic() < deadline:
+            if _query_service_state() == "RUNNING":
+                return
+            time.sleep(0.5)
     except Exception:
         pass
 
@@ -254,6 +301,43 @@ def install_service() -> tuple[bool, str]:
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
 
+        # Harden ProgramData directory NTFS ACL (SYSTEM + Administrators only)
+        harden_program_data_acl(PROGRAM_DATA_DIR)
+
+        # Enable SoftwareSASGeneration = 1 so sas.dll!SendSAS(False) works for remote Ctrl+Alt+Del
+        subprocess.run(
+            [
+                "reg",
+                "add",
+                r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System",
+                "/v",
+                "SoftwareSASGeneration",
+                "/t",
+                "REG_DWORD",
+                "/d",
+                "1",
+                "/f",
+            ],
+            capture_output=True,
+            timeout=6,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+
+        # Remove any existing rule first so repeated installs never create duplicate Firewall rules
+        subprocess.run(
+            [
+                "netsh",
+                "advfirewall",
+                "firewall",
+                "delete",
+                "rule",
+                "name=TouchDesk Host Service",
+            ],
+            capture_output=True,
+            timeout=6,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+
         # Allow inbound UDP through Windows Firewall on all profiles
         subprocess.run(
             [
@@ -295,6 +379,8 @@ def install_service() -> tuple[bool, str]:
 
 def uninstall_service() -> tuple[bool, str]:
     try:
+        # Remove boot persistence Task Scheduler entry first so reboot will not zombie-reinstall
+        uninstall_boot_task()
         subprocess.run(
             ["sc", "stop", SERVICE_NAME],
             capture_output=True,
@@ -390,11 +476,23 @@ class SERVICE_TABLE_ENTRYW(ctypes.Structure):
     ]
 
 
+WAIT_OBJECT_0 = 0x00000000
+
 kernel32.WTSGetActiveConsoleSessionId.restype = wintypes.DWORD
 kernel32.GetCurrentProcess.restype = wintypes.HANDLE
 kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
 kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
 kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+kernel32.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPWSTR]
+kernel32.CreateEventW.restype = wintypes.HANDLE
+kernel32.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPWSTR]
+kernel32.OpenEventW.restype = wintypes.HANDLE
+kernel32.SetEvent.argtypes = [wintypes.HANDLE]
+kernel32.SetEvent.restype = wintypes.BOOL
+kernel32.ResetEvent.argtypes = [wintypes.HANDLE]
+kernel32.ResetEvent.restype = wintypes.BOOL
+kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+kernel32.WaitForSingleObject.restype = wintypes.DWORD
 
 advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
 advapi32.DuplicateTokenEx.argtypes = [
@@ -419,6 +517,7 @@ advapi32.CreateProcessAsUserW.argtypes = [
     ctypes.POINTER(STARTUPINFOW),
     ctypes.POINTER(PROCESS_INFORMATION),
 ]
+advapi32.CreateProcessAsUserW.restype = wintypes.BOOL
 advapi32.RegisterServiceCtrlHandlerW.argtypes = [wintypes.LPWSTR, SERVICE_CTRL_FUNC]
 advapi32.RegisterServiceCtrlHandlerW.restype = wintypes.HANDLE
 advapi32.SetServiceStatus.argtypes = [wintypes.HANDLE, ctypes.POINTER(SERVICE_STATUS)]
@@ -447,10 +546,11 @@ def _spawn_system_worker_in_session(session_id: int) -> wintypes.HANDLE | None:
         pi = PROCESS_INFORMATION()
 
         cmd = f'"{sys.executable}" --worker'
+        cmd_buf = ctypes.create_unicode_buffer(cmd)
         ok = advapi32.CreateProcessAsUserW(
             h_dup,
             None,
-            cmd,
+            cmd_buf,
             None,
             None,
             False,
@@ -496,44 +596,94 @@ def run_as_windows_service():
             stop_flag[0] = True
             _report(SERVICE_STOP_PENDING)
 
+    def _stop_worker_gracefully(worker_proc, h_stop_evt):
+        if worker_proc is None:
+            return
+        try:
+            if h_stop_evt:
+                kernel32.SetEvent(h_stop_evt)
+            wait_res = kernel32.WaitForSingleObject(worker_proc, 3500)
+            if wait_res != WAIT_OBJECT_0:
+                kernel32.TerminateProcess(worker_proc, 0)
+                kernel32.WaitForSingleObject(worker_proc, 500)
+        except Exception:
+            try:
+                kernel32.TerminateProcess(worker_proc, 0)
+            except Exception:
+                pass
+        finally:
+            try:
+                kernel32.CloseHandle(worker_proc)
+            except Exception:
+                pass
+
     @SERVICE_MAIN_FUNC
     def _service_main(_argc, _argv):
         status_handle[0] = advapi32.RegisterServiceCtrlHandlerW(SERVICE_NAME, _ctrl_handler)
         _report(SERVICE_RUNNING)
 
+        h_stop_evt = kernel32.CreateEventW(None, True, False, WORKER_STOP_EVENT_NAME)
         worker_proc = None
         worker_session = -1
+        worker_started_at = 0.0
+        crash_streak = 0
+        backoff_steps = (2.0, 5.0, 15.0)
 
-        while not stop_flag[0]:
-            active_session = kernel32.WTSGetActiveConsoleSessionId()
-            need_spawn = False
+        try:
+            while not stop_flag[0]:
+                active_session = kernel32.WTSGetActiveConsoleSessionId()
+                need_spawn = False
+                spawn_delay = 0.0
 
-            if worker_proc is None:
-                need_spawn = active_session != 0xFFFFFFFF
-            else:
-                exit_code = wintypes.DWORD(0)
-                kernel32.GetExitCodeProcess(worker_proc, ctypes.byref(exit_code))
-                if exit_code.value != STILL_ACTIVE or active_session != worker_session:
-                    try:
-                        kernel32.TerminateProcess(worker_proc, 0)
-                    except Exception:
-                        pass
-                    kernel32.CloseHandle(worker_proc)
-                    worker_proc = None
+                if worker_proc is None:
                     need_spawn = active_session != 0xFFFFFFFF
+                else:
+                    exit_code = wintypes.DWORD(0)
+                    kernel32.GetExitCodeProcess(worker_proc, ctypes.byref(exit_code))
+                    session_changed = active_session != worker_session
+                    process_exited = exit_code.value != STILL_ACTIVE
 
-            if need_spawn:
-                worker_proc = _spawn_system_worker_in_session(active_session)
-                worker_session = active_session
+                    if process_exited or session_changed:
+                        if process_exited and not session_changed:
+                            lived_sec = time.monotonic() - worker_started_at
+                            if lived_sec < 15.0:
+                                crash_streak += 1
+                                spawn_delay = backoff_steps[min(crash_streak - 1, len(backoff_steps) - 1)]
+                            else:
+                                crash_streak = 0
+                        else:
+                            crash_streak = 0
 
-            time.sleep(2.0)
+                        _stop_worker_gracefully(worker_proc, h_stop_evt)
+                        worker_proc = None
+                        need_spawn = active_session != 0xFFFFFFFF
+                    elif (time.monotonic() - worker_started_at) >= 15.0:
+                        crash_streak = 0
 
-        if worker_proc is not None:
-            try:
-                kernel32.TerminateProcess(worker_proc, 0)
-            except Exception:
-                pass
-            kernel32.CloseHandle(worker_proc)
+                if need_spawn and not stop_flag[0]:
+                    if spawn_delay > 0.0:
+                        wait_until = time.monotonic() + spawn_delay
+                        while not stop_flag[0] and time.monotonic() < wait_until:
+                            time.sleep(0.5)
+                    if not stop_flag[0]:
+                        if h_stop_evt:
+                            kernel32.ResetEvent(h_stop_evt)
+                        worker_proc = _spawn_system_worker_in_session(active_session)
+                        worker_session = active_session
+                        worker_started_at = time.monotonic()
+
+                for _ in range(4):
+                    if stop_flag[0]:
+                        break
+                    time.sleep(0.5)
+        finally:
+            if worker_proc is not None:
+                _stop_worker_gracefully(worker_proc, h_stop_evt)
+            if h_stop_evt:
+                try:
+                    kernel32.CloseHandle(h_stop_evt)
+                except Exception:
+                    pass
 
         _report(SERVICE_STOPPED)
 

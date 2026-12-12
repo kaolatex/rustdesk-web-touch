@@ -10,6 +10,7 @@ TouchDesk Host — Ultra-Low-Latency Standalone Windows WebRTC P2P Host Agent
 """
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 from ctypes import wintypes
 import fractions
@@ -23,6 +24,7 @@ import string
 import sys
 import threading
 import time
+import urllib.parse
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
@@ -82,6 +84,8 @@ from updater import check_for_update, download_and_apply_update
 from win_service import (
     INSTALLED_EXE,
     PROGRAM_DATA_DIR,
+    WORKER_STOP_EVENT_NAME,
+    harden_program_data_acl,
     install_boot_task,
     install_service,
     is_boot_task_installed,
@@ -243,6 +247,10 @@ def load_or_create_config() -> dict:
         try:
             data = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
             if data.get("device_id") and data.get("password"):
+                dirty = False
+                if not str(data.get("host_token") or "").strip():
+                    data["host_token"] = secrets.token_hex(32)
+                    dirty = True
                 data.setdefault("signal_url", DEFAULT_SIGNAL_URL)
                 data.setdefault("fps", 30)
                 data.setdefault("max_width", 1920)
@@ -253,6 +261,8 @@ def load_or_create_config() -> dict:
                 data.setdefault("turn_url", "")
                 data.setdefault("turn_username", "")
                 data.setdefault("turn_credential", "")
+                if dirty:
+                    save_config(data)
                 return data
         except Exception:
             pass
@@ -260,6 +270,7 @@ def load_or_create_config() -> dict:
     cfg = {
         "device_id": generate_device_id(),
         "password": generate_password(8),
+        "host_token": secrets.token_hex(32),
         "signal_url": DEFAULT_SIGNAL_URL,
         "fps": 30,
         "max_width": 1920,
@@ -277,7 +288,12 @@ def load_or_create_config() -> dict:
 
 def save_config(cfg: dict) -> None:
     cfg_path = get_config_path()
-    cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    tmp = cfg_path.with_suffix(cfg_path.suffix + f".{os.getpid()}.tmp")
+    try:
+        tmp.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        os.replace(str(tmp), str(cfg_path))
+    except Exception:
+        cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
 
 
 # ==================== Win32 SendInput (Native Zero-Latency Input) ====================
@@ -510,6 +526,17 @@ def send_unicode_text(text: str):
         send_inputs(inputs)
 
 
+MODIFIER_VK_MAP = {
+    "control": (0x11, False),
+    "ctrl": (0x11, False),
+    "shift": (0x10, False),
+    "alt": (0x12, False),
+    "meta": (0x5B, True),
+    "win": (0x5B, True),
+    "command": (0x5B, True),
+}
+
+
 def resolve_vk(key_name: str):
     if key_name in VK_MAP:
         return VK_MAP[key_name], key_name in EXTENDED_KEYS
@@ -546,10 +573,27 @@ def handle_input_payload(data: dict, coord_w: int, coord_h: int, mon: Optional[d
         key_name = str(data.get("key", ""))
         down = bool(data.get("down", True))
         vk, ext = resolve_vk(key_name)
+        raw_mods = data.get("modifiers")
+        mod_vks: list[tuple[int, bool]] = []
+        if down and isinstance(raw_mods, list):
+            seen_mod_vks: set[int] = set()
+            for mod_name in raw_mods:
+                pair = MODIFIER_VK_MAP.get(str(mod_name or "").strip().lower())
+                if pair and pair[0] != vk and pair[0] not in seen_mod_vks:
+                    seen_mod_vks.add(pair[0])
+                    mod_vks.append(pair)
         if vk is not None:
+            for mvk, mext in mod_vks:
+                key_vk(mvk, True, mext)
             key_vk(vk, down, ext)
+            for mvk, mext in reversed(mod_vks):
+                key_vk(mvk, False, mext)
         elif len(key_name) == 1 and down:
+            for mvk, mext in mod_vks:
+                key_vk(mvk, True, mext)
             send_unicode_text(key_name)
+            for mvk, mext in reversed(mod_vks):
+                key_vk(mvk, False, mext)
     elif mtype == "key_combo":
         keys = [str(k.get("key", "")) for k in data.get("keys", []) if isinstance(k, dict)]
         vks = [resolve_vk(k) for k in keys]
@@ -558,6 +602,17 @@ def handle_input_payload(data: dict, coord_w: int, coord_h: int, mon: Optional[d
             key_vk(vk, True, ext)
         for vk, ext in reversed(vks):
             key_vk(vk, False, ext)
+
+
+def _co_init_capture_thread() -> None:
+    """Initialize COM (COINIT_MULTITHREADED = 0) on the dedicated single capture thread."""
+    try:
+        ole32 = ctypes.WinDLL("ole32", use_last_error=True)
+        ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+        ole32.CoInitializeEx.restype = ctypes.c_long
+        ole32.CoInitializeEx(None, 0)
+    except Exception:
+        pass
 
 
 # ==================== Ultra-Fast DXGI + Live-Resolution Desktop Video Track ====================
@@ -572,6 +627,41 @@ class DesktopVideoTrack(VideoStreamTrack):
         self.quality_preset = "balanced"
         self.target_bitrate = QUALITY_PROFILES["balanced"][2]
         self.sct = None
+        self.dx_cam = None
+        self.display_count = 1
+        self.display_index = 1
+        self.mon = {"left": 0, "top": 0, "width": 1280, "height": 720}
+        self.src_w = 1280
+        self.src_h = 720
+
+        self._lock = threading.Lock()
+        self.max_width = initial_max_width
+        self.out_w = 1280
+        self.out_h = 720
+
+        self._start = time.perf_counter()
+        self._last_activity = self._start
+        self._prev_sample: Optional[bytes] = None
+        self._last_frame: Optional[av.VideoFrame] = None
+        self._last_desktop_name = "Default"
+        self._slow_streak = 0
+        self._fast_streak = 0
+        self._headless_bgra: Optional[np.ndarray] = None
+        self._dx_none_streak = 0
+        self._dx_recreate_after = 0.0
+        self._stopped = False
+
+        # Dedicated single capture thread owns COM + dxcam + mss exclusively (zero handle leaks)
+        self._cap_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="td_capture")
+        try:
+            self._cap_executor.submit(self._init_capture_on_thread).result(timeout=4.0)
+        except Exception:
+            pass
+        self._apply_dimensions(initial_max_width)
+
+    def _init_capture_on_thread(self) -> None:
+        _co_init_capture_thread()
+        switch_to_input_desktop()
         try:
             self.sct = mss.MSS()
             self.display_count = max(1, len(self.sct.monitors) - 1)
@@ -585,28 +675,30 @@ class DesktopVideoTrack(VideoStreamTrack):
         self.src_w = max(2, int(self.mon.get("width", 1280)))
         self.src_h = max(2, int(self.mon.get("height", 720)))
 
-        # Try ultra-fast DXGI Desktop Duplication (~3-5ms) with seamless GDI fallback
-        self.dx_cam = None
+        # Try ultra-fast DXGI Desktop Duplication (~3-5ms) on the capture thread
         if _dxcam is not None:
             try:
                 self.dx_cam = _dxcam.create(output_idx=self.display_index - 1, output_color="BGRA")
             except Exception:
                 self.dx_cam = None
+                self._dx_recreate_after = time.monotonic() + 2.0
 
-        self._lock = threading.Lock()
-        self.max_width = initial_max_width
-        self.out_w = 1280
-        self.out_h = 720
-        self._apply_dimensions(initial_max_width)
+    def _release_dx_cam_on_thread(self) -> None:
+        if self.dx_cam is not None:
+            try:
+                self.dx_cam.release()
+            except Exception:
+                pass
+            self.dx_cam = None
 
-        self._start = time.perf_counter()
-        self._last_activity = self._start
-        self._prev_sample: Optional[bytes] = None
-        self._last_frame: Optional[av.VideoFrame] = None
-        self._last_desktop_name = "Default"
-        self._slow_streak = 0
-        self._fast_streak = 0
-        self._headless_bgra: Optional[np.ndarray] = None
+    def _release_capture_on_thread(self) -> None:
+        self._release_dx_cam_on_thread()
+        if self.sct is not None:
+            try:
+                self.sct.close()
+            except Exception:
+                pass
+            self.sct = None
 
     def _apply_dimensions(self, max_width: int):
         self.max_width = max_width
@@ -673,7 +765,15 @@ class DesktopVideoTrack(VideoStreamTrack):
         return bgra
 
     def set_display(self, index: int) -> tuple[int, int, int, int]:
-        """Switch active capture monitor live without renegotiating WebRTC."""
+        """Switch active capture monitor live on the capture thread without renegotiating WebRTC."""
+        if self._stopped:
+            return self.display_index, self.display_count, self.out_w, self.out_h
+        try:
+            return self._cap_executor.submit(self._set_display_on_thread, index).result(timeout=3.0)
+        except Exception:
+            return self.display_index, self.display_count, self.out_w, self.out_h
+
+    def _set_display_on_thread(self, index: int) -> tuple[int, int, int, int]:
         with self._lock:
             if self.sct is None:
                 try:
@@ -701,18 +801,16 @@ class DesktopVideoTrack(VideoStreamTrack):
             self.src_w = max(2, int(self.mon.get("width", 1280)))
             self.src_h = max(2, int(self.mon.get("height", 720)))
 
-            if self.dx_cam is not None:
-                try:
-                    self.dx_cam.release()
-                except Exception:
-                    pass
-                self.dx_cam = None
+            self._release_dx_cam_on_thread()
+            self._dx_none_streak = 0
 
             if _dxcam is not None:
                 try:
                     self.dx_cam = _dxcam.create(output_idx=self.display_index - 1, output_color="BGRA")
+                    self._dx_recreate_after = 0.0
                 except Exception:
                     self.dx_cam = None
+                    self._dx_recreate_after = time.monotonic() + 2.0
 
             self._apply_dimensions(self.max_width)
             self._prev_sample = None
@@ -748,14 +846,15 @@ class DesktopVideoTrack(VideoStreamTrack):
             out_w, out_h = self.out_w, self.out_h
             src_w, src_h = self.src_w, self.src_h
             mon = self.mon
-            dx_cam = self.dx_cam
 
         arr = None
-        _, desk_name = switch_to_input_desktop()
-        if desk_name != self._last_desktop_name:
-            self._last_desktop_name = desk_name
+        desk_ok, desk_name = switch_to_input_desktop()
+        effective_desk = desk_name if desk_ok else "__unavailable__"
+        if effective_desk != self._last_desktop_name:
+            self._last_desktop_name = effective_desk
             self._prev_sample = None
             self._last_frame = None
+            self._dx_none_streak = 0
             try:
                 if self.sct is not None:
                     self.sct.close()
@@ -771,20 +870,48 @@ class DesktopVideoTrack(VideoStreamTrack):
                 src_w, src_h = self.src_w, self.src_h
                 mon = self.mon
 
-        # 1) Ultra-fast DXGI Desktop Duplication on Default desktop (~3-4ms)
-        # On Winlogon / UAC Secure Desktop, use GDI mss on the switched input desktop.
-        if desk_name == "Default" and dx_cam is not None:
-            try:
-                dx_arr = dx_cam.grab()
-                if dx_arr is None and self._last_frame is not None and self._last_frame.width == out_w:
-                    if skip_unchanged:
-                        return None, (time.perf_counter() - t0) * 1000.0
-                    return self._last_frame, (time.perf_counter() - t0) * 1000.0
-                if dx_arr is not None:
-                    arr = dx_arr
-                    src_h, src_w = arr.shape[0], arr.shape[1]
-            except Exception:
-                arr = None
+        # 1) Ultra-fast DXGI Desktop Duplication ONLY when confirmed on Default desktop (~3-4ms)
+        # On Winlogon / UAC Secure Desktop (or when switch_to_input_desktop fails), fall through to GDI mss.
+        if desk_ok and desk_name == "Default":
+            now_mono = time.monotonic()
+            if self.dx_cam is None and _dxcam is not None and now_mono >= self._dx_recreate_after:
+                try:
+                    self.dx_cam = _dxcam.create(output_idx=self.display_index - 1, output_color="BGRA")
+                    self._dx_none_streak = 0
+                except Exception:
+                    self.dx_cam = None
+                    self._dx_recreate_after = now_mono + 2.0
+
+            if self.dx_cam is not None:
+                try:
+                    dx_arr = self.dx_cam.grab()
+                    if dx_arr is None:
+                        self._dx_none_streak += 1
+                        if self._dx_none_streak >= 15:
+                            # Likely DXGI_ERROR_ACCESS_LOST / display sleep -> recreate after cooldown
+                            self._release_dx_cam_on_thread()
+                            self._dx_recreate_after = time.monotonic() + 2.0
+                            self._dx_none_streak = 0
+                        elif self._last_frame is not None and self._last_frame.width == out_w:
+                            if skip_unchanged:
+                                return None, (time.perf_counter() - t0) * 1000.0
+                            return self._last_frame, (time.perf_counter() - t0) * 1000.0
+                    else:
+                        self._dx_none_streak = 0
+                        arr = dx_arr
+                        cap_h, cap_w = int(arr.shape[0]), int(arr.shape[1])
+                        if cap_w != src_w or cap_h != src_h:
+                            with self._lock:
+                                self.src_w = max(2, cap_w)
+                                self.src_h = max(2, cap_h)
+                                self._apply_dimensions(self.max_width)
+                                out_w, out_h = self.out_w, self.out_h
+                                src_w, src_h = self.src_w, self.src_h
+                except Exception:
+                    self._release_dx_cam_on_thread()
+                    self._dx_recreate_after = time.monotonic() + 2.0
+                    self._dx_none_streak = 0
+                    arr = None
 
         # 2) GDI mss fallback (auto-switches thread into Winlogon / UAC Secure Desktop when locked)
         if arr is None:
@@ -820,21 +947,35 @@ class DesktopVideoTrack(VideoStreamTrack):
             if raw is None:
                 # Headless / no monitor plugged in: synthesize a clean 1280x720 BGRA frame
                 arr = self._make_headless_bgra()
-                src_h, src_w = arr.shape[0], arr.shape[1]
+                src_h, src_w = int(arr.shape[0]), int(arr.shape[1])
             else:
                 bgra = raw.bgra
+                raw_h, raw_w = int(raw.height), int(raw.width)
+                if raw_w != src_w or raw_h != src_h:
+                    with self._lock:
+                        self.src_w = max(2, raw_w)
+                        self.src_h = max(2, raw_h)
+                        self._apply_dimensions(self.max_width)
+                        out_w, out_h = self.out_w, self.out_h
+                        src_w, src_h = self.src_w, self.src_h
                 sample = bgra[::4096]
                 if (
                     self._prev_sample is not None
                     and sample == self._prev_sample
                     and self._last_frame is not None
                     and self._last_frame.width == out_w
+                    and self._last_frame.height == out_h
                 ):
                     if skip_unchanged:
                         return None, (time.perf_counter() - t0) * 1000.0
                     return self._last_frame, (time.perf_counter() - t0) * 1000.0
                 self._prev_sample = sample
-                arr = np.frombuffer(bgra, dtype=np.uint8).reshape((src_h, src_w, 4))
+                try:
+                    arr = np.frombuffer(bgra, dtype=np.uint8).reshape((raw_h, raw_w, 4))
+                    src_h, src_w = raw_h, raw_w
+                except ValueError:
+                    arr = self._make_headless_bgra()
+                    src_h, src_w = int(arr.shape[0]), int(arr.shape[1])
 
         self._last_activity = time.perf_counter()
 
@@ -875,7 +1016,8 @@ class DesktopVideoTrack(VideoStreamTrack):
         is_idle = (t0 - self._last_activity) > 0.45
         target_fps = self.idle_fps if is_idle else self.active_fps
 
-        frame, _ = await asyncio.to_thread(self._grab_and_convert)
+        loop = asyncio.get_running_loop()
+        frame, _ = await loop.run_in_executor(self._cap_executor, self._grab_and_convert)
 
         # Always yield cleanly to asyncio event loop so fast-channel mouse/ping stay ~0-3ms
         elapsed = time.perf_counter() - t0
@@ -888,15 +1030,14 @@ class DesktopVideoTrack(VideoStreamTrack):
         return frame
 
     def stop(self):
+        self._stopped = True
         super().stop()
-        if self.dx_cam is not None:
-            try:
-                self.dx_cam.release()
-            except Exception:
-                pass
-            self.dx_cam = None
         try:
-            self.sct.close()
+            self._cap_executor.submit(self._release_capture_on_thread).result(timeout=1.5)
+        except Exception:
+            pass
+        try:
+            self._cap_executor.shutdown(wait=False, cancel_futures=True)
         except Exception:
             pass
 
@@ -929,11 +1070,20 @@ class DirectAnnexBStreamer:
         self._target_bitrate = max(800_000, min(8_000_000, int(bitrate)))
         self._force_key = True
 
+    def _close_codec(self):
+        ctx = self._codec
+        self._codec = None
+        if ctx is not None:
+            try:
+                ctx.close()
+            except Exception:
+                pass
+
     def stop(self):
         self._closed = True
         if self._task:
             self._task.cancel()
-        self._codec = None
+        self._close_codec()
 
     def _capture_and_encode_annexb(self, force_key: bool) -> Optional[bytes]:
         frame, _ = self.track._grab_and_convert(skip_unchanged=not force_key)
@@ -948,7 +1098,7 @@ class DirectAnnexBStreamer:
             or self._codec.height != h
             or abs(effective_br - self._codec.bit_rate) / max(1, self._codec.bit_rate) > 0.2
         ):
-            self._codec = None
+            self._close_codec()
             force_key = True
 
         if self._codec is None:
@@ -991,42 +1141,55 @@ class DirectAnnexBStreamer:
     async def _run(self):
         max_chunk = 48000  # Keep every SCTP message <= 48 KB (well below 64 KB WebRTC limit)
         congested_ticks = 0
-        while not self._closed and self.channel.readyState == "open":
-            buffered = getattr(self.channel, "bufferedAmount", 0)
-            if buffered > 131072:
-                congested_ticks += 1
-                if congested_ticks >= 4:
-                    self._congestion_scale = max(0.55, self._congestion_scale * 0.85)
-                    congested_ticks = 0
-                await asyncio.sleep(0.012)
-                continue
-            elif self._congestion_scale < 1.0 and buffered < 32768:
-                self._congestion_scale = min(1.0, self._congestion_scale + 0.02)
+        stalled_since: Optional[float] = None
+        loop = asyncio.get_running_loop()
+        try:
+            while not self._closed and self.channel.readyState == "open":
+                buffered = getattr(self.channel, "bufferedAmount", 0)
+                if buffered > 131072:
+                    now_m = time.monotonic()
+                    if stalled_since is None:
+                        stalled_since = now_m
+                    elif (now_m - stalled_since) > 10.0:
+                        # Stalled SCTP buffer for >10s continuously -> exit cleanly
+                        break
+                    congested_ticks += 1
+                    if congested_ticks >= 4:
+                        self._congestion_scale = max(0.55, self._congestion_scale * 0.85)
+                        congested_ticks = 0
+                    await asyncio.sleep(0.012)
+                    continue
+                else:
+                    stalled_since = None
+                    if self._congestion_scale < 1.0 and buffered < 32768:
+                        self._congestion_scale = min(1.0, self._congestion_scale + 0.02)
 
-            interval = 1.0 / max(15, min(60, self.track.active_fps))
-            t0 = time.perf_counter()
-            need_key = self._force_key
-            if need_key:
-                self._force_key = False
+                interval = 1.0 / max(15, min(60, self.track.active_fps))
+                t0 = time.perf_counter()
+                need_key = self._force_key
+                if need_key:
+                    self._force_key = False
 
-            res = await asyncio.to_thread(self._capture_and_encode_annexb, need_key)
-            if res is not None and not self._closed and self.channel.readyState == "open":
-                is_key, w, h, payload = res
-                total = len(payload)
-                try:
-                    for offset in range(0, total, max_chunk):
-                        part = payload[offset : offset + max_chunk]
-                        flags = (1 if is_key else 0) | (2 if offset == 0 else 0) | (4 if offset + max_chunk >= total else 0)
-                        hdr = bytes([flags, (w >> 8) & 0xFF, w & 0xFF, (h >> 8) & 0xFF, h & 0xFF])
-                        self.channel.send(hdr + part)
-                except Exception:
-                    break
+                res = await loop.run_in_executor(self.track._cap_executor, self._capture_and_encode_annexb, need_key)
+                if res is not None and not self._closed and self.channel.readyState == "open":
+                    is_key, w, h, payload = res
+                    total = len(payload)
+                    try:
+                        for offset in range(0, total, max_chunk):
+                            part = payload[offset : offset + max_chunk]
+                            flags = (1 if is_key else 0) | (2 if offset == 0 else 0) | (4 if offset + max_chunk >= total else 0)
+                            hdr = bytes([flags, (w >> 8) & 0xFF, w & 0xFF, (h >> 8) & 0xFF, h & 0xFF])
+                            self.channel.send(hdr + part)
+                    except Exception:
+                        break
 
-            elapsed = time.perf_counter() - t0
-            is_idle = (time.perf_counter() - self.track._last_activity) > 0.35
-            pace = interval * (1.25 if self._congestion_scale < 0.8 else 1.0)
-            wait = 0.075 if (res is None and is_idle) else max(0.004, pace - elapsed)
-            await asyncio.sleep(wait)
+                elapsed = time.perf_counter() - t0
+                is_idle = (time.perf_counter() - self.track._last_activity) > 0.35
+                pace = interval * (1.25 if self._congestion_scale < 0.8 else 1.0)
+                wait = 0.075 if (res is None and is_idle) else max(0.004, pace - elapsed)
+                await asyncio.sleep(wait)
+        finally:
+            self._close_codec()
 
 
 # ==================== WebRTC Helper Utilities ====================
@@ -1036,9 +1199,48 @@ def _extract_dtls_fingerprint(sdp: str) -> str:
     return m.group(1).upper() if m else ""
 
 
-def _convert_ice_servers(raw_servers: Any, cfg: dict) -> list[RTCIceServer]:
-    """Convert JS RTCIceServer dicts + optional custom TURN config into aiortc RTCIceServer objects."""
-    servers: list[RTCIceServer] = []
+def _turn_url_priority(url: str, force_relay: bool) -> int:
+    low = str(url or "").strip().lower()
+    if low.startswith("turns:"):
+        return 0 if force_relay else 2
+    if low.startswith("turn:") and "transport=tcp" in low:
+        return 1 if force_relay else 3
+    if low.startswith("turn:"):
+        return 2 if force_relay else 1
+    return 4  # stun: / stuns:
+
+
+def _convert_ice_servers(raw_servers: Any, cfg: dict, force_relay: bool = False) -> list[RTCIceServer]:
+    """
+    Convert JS RTCIceServer dicts + optional custom TURN config into aiortc RTCIceServer objects.
+    - User-configured `cfg["turn_url"]` is ALWAYS placed first so it is never shadowed.
+    - When `force_relay=True`, TCP/TLS TURN URLs (`turns:` and `turn:...?transport=tcp`) are
+      reordered ahead of UDP `turn:` so aiortc's single-TURN selector picks TCP/TLS relay.
+    """
+    ordered_entries: list[tuple[int, int, RTCIceServer]] = []
+    seq = 0
+
+    # 1) User-configured custom TURN goes FIRST
+    turn_url = str(cfg.get("turn_url") or "").strip()
+    if turn_url:
+        custom_urls = [u.strip() for u in turn_url.split(",") if u.strip()]
+        if force_relay:
+            custom_urls.sort(key=lambda u: _turn_url_priority(u, True))
+        if custom_urls:
+            t_kwargs: dict[str, Any] = {"urls": custom_urls}
+            t_user = str(cfg.get("turn_username") or "").strip()
+            t_cred = str(cfg.get("turn_credential") or "").strip()
+            if t_user:
+                t_kwargs["username"] = t_user
+            if t_cred:
+                t_kwargs["credential"] = t_cred
+            try:
+                ordered_entries.append((-1, seq, RTCIceServer(**t_kwargs)))
+                seq += 1
+            except Exception:
+                pass
+
+    # 2) Worker-provided / dynamic STUN + TURN servers
     if isinstance(raw_servers, list):
         for item in raw_servers:
             if not isinstance(item, dict):
@@ -1052,6 +1254,10 @@ def _convert_ice_servers(raw_servers: Any, cfg: dict) -> list[RTCIceServer]:
                 continue
             if not url_list:
                 continue
+
+            if force_relay:
+                url_list = sorted(url_list, key=lambda u: _turn_url_priority(u, True))
+
             username = item.get("username")
             credential = item.get("credential")
             kwargs: dict[str, Any] = {"urls": url_list}
@@ -1060,23 +1266,16 @@ def _convert_ice_servers(raw_servers: Any, cfg: dict) -> list[RTCIceServer]:
             if isinstance(credential, str) and credential:
                 kwargs["credential"] = credential
             try:
-                servers.append(RTCIceServer(**kwargs))
+                best_prio = min(_turn_url_priority(u, force_relay) for u in url_list)
+                ordered_entries.append((best_prio if force_relay else 10, seq, RTCIceServer(**kwargs)))
+                seq += 1
             except Exception:
                 continue
 
-    turn_url = str(cfg.get("turn_url") or "").strip()
-    if turn_url:
-        t_kwargs: dict[str, Any] = {"urls": [turn_url]}
-        t_user = str(cfg.get("turn_username") or "").strip()
-        t_cred = str(cfg.get("turn_credential") or "").strip()
-        if t_user:
-            t_kwargs["username"] = t_user
-        if t_cred:
-            t_kwargs["credential"] = t_cred
-        try:
-            servers.append(RTCIceServer(**t_kwargs))
-        except Exception:
-            pass
+    if force_relay:
+        ordered_entries.sort(key=lambda pair: (pair[0], pair[1]))
+
+    servers = [srv for _prio, _idx, srv in ordered_entries]
 
     if not servers:
         servers = [
@@ -1084,6 +1283,67 @@ def _convert_ice_servers(raw_servers: Any, cfg: dict) -> list[RTCIceServer]:
             RTCIceServer(urls=["stun:stun.cloudflare.com:3478"]),
         ]
     return servers
+
+
+GLOBAL_ENGINE_MUTEX_NAME = "Global\\TouchDeskHostEngine_v1"
+LOCAL_ENGINE_MUTEX_NAME = "Local\\TouchDeskHostEngine_v1"
+CLIPBOARD_IMG_CHUNK_CHARS = 24576
+CLIPBOARD_IMG_MAX_B64_CHARS = 4_500_000
+
+
+def acquire_global_engine_mutex():
+    """
+    Acquire system-wide Global\\TouchDeskHostEngine_v1 mutex so SYSTEM --worker and
+    User GUI (or --boot) NEVER connect simultaneously and fight over the same Room ID.
+    Returns HANDLE if acquired, or None if another engine instance already owns it.
+    """
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPWSTR]
+    k32.CreateMutexW.restype = wintypes.HANDLE
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+
+    handle = k32.CreateMutexW(None, False, GLOBAL_ENGINE_MUTEX_NAME)
+    err = ctypes.get_last_error()
+    if handle:
+        if err == 183:  # ERROR_ALREADY_EXISTS
+            k32.CloseHandle(handle)
+            return None
+        return handle
+
+    # Non-admin session cannot create Global\ mutex (ERROR_ACCESS_DENIED = 5);
+    # first check if Global\ already exists via OpenMutexW, else fall back to Local\.
+    if err == 5:
+        k32.OpenMutexW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPWSTR]
+        k32.OpenMutexW.restype = wintypes.HANDLE
+        SYNCHRONIZE = 0x00100000
+        existing = k32.OpenMutexW(SYNCHRONIZE, False, GLOBAL_ENGINE_MUTEX_NAME)
+        if existing:
+            k32.CloseHandle(existing)
+            return None
+        local_h = k32.CreateMutexW(None, False, LOCAL_ENGINE_MUTEX_NAME)
+        local_err = ctypes.get_last_error()
+        if local_h:
+            if local_err == 183:
+                k32.CloseHandle(local_h)
+                return None
+            return local_h
+    return None
+
+
+def release_mutex_handle(handle) -> None:
+    if not handle:
+        return
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.ReleaseMutex.argtypes = [wintypes.HANDLE]
+        k32.ReleaseMutex.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        k32.ReleaseMutex(handle)
+        k32.CloseHandle(handle)
+    except Exception:
+        pass
 
 
 # ==================== Background WebRTC Engine ====================
@@ -1094,17 +1354,22 @@ class HostEngine:
         on_status: Callable[[str, str], None],
         on_approval_request: Optional[Callable[[str, str, str, int, Callable[[str], None]], None]] = None,
         on_otp_rotated: Optional[Callable[[str], None]] = None,
+        watch_stop_event: bool = False,
     ):
         self.cfg = cfg
         self.on_status = on_status
         self.on_approval_request = on_approval_request
         self.on_otp_rotated = on_otp_rotated
+        self._watch_stop_event = bool(watch_stop_event)
         self.peers: Dict[str, RTCPeerConnection] = {}
         self.tracks: Dict[str, DesktopVideoTrack] = {}
         self.audio_tracks: Dict[str, WasapiLoopbackAudioTrack] = {}
         self.streamers: Dict[str, DirectAnnexBStreamer] = {}
         self.file_sessions: Dict[str, FileTransferSession] = {}
         self.session_auth_modes: Dict[str, str] = {}
+        self._pending_ice: Dict[str, list[dict[str, Any]]] = {}
+        self._clip_img_buffers: Dict[str, dict[str, Any]] = {}
+        self._auth_tasks: Dict[str, asyncio.Task] = {}
         self.security = SecurityManager()
         self.privacy_curtain = PrivacyCurtainManager()
         self._dynamic_ice_raw: list[dict[str, Any]] = []
@@ -1113,19 +1378,33 @@ class HostEngine:
         self._local_macs: list[str] = []
         self._broadcast_ip: str = "255.255.255.255"
         self._stop_flag = False
+        self._active_ws = None
+        self._engine_mutex = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._thread: Optional[threading.Thread] = None
 
-    def start(self):
+    def start(self) -> bool:
+        if self._engine_mutex is None:
+            self._engine_mutex = acquire_global_engine_mutex()
+            if self._engine_mutex is None:
+                return False
         self._stop_flag = False
         self._thread = threading.Thread(target=self._run_thread, daemon=True)
         self._thread.start()
+        return True
 
     def stop(self):
         self._stop_flag = True
         release_all_locks(self.privacy_curtain)
         if self._loop and self._loop.is_running():
-            asyncio.run_coroutine_threadsafe(self._shutdown(), self._loop)
+            fut = asyncio.run_coroutine_threadsafe(self._shutdown(), self._loop)
+            try:
+                fut.result(timeout=2.0)
+            except Exception:
+                pass
+        else:
+            release_mutex_handle(self._engine_mutex)
+            self._engine_mutex = None
 
     def apply_resolution_all(self, mode: str):
         for track in list(self.tracks.values()):
@@ -1134,12 +1413,29 @@ class HostEngine:
             st.request_keyframe()
 
     async def _shutdown(self):
+        self._stop_flag = True
+        for t in list(self._auth_tasks.values()):
+            t.cancel()
+        self._auth_tasks.clear()
+        self._pending_ice.clear()
+        self._clip_img_buffers.clear()
+        ws = self._active_ws
+        self._active_ws = None
+        if ws is not None:
+            try:
+                await ws.close()
+            except Exception:
+                pass
         for cid in list(self.peers.keys()):
             await self._close_peer(cid)
         release_all_locks(self.privacy_curtain)
+        # Restore Windows power management on the same engine thread that enabled it
         set_prevent_sleep(False)
+        release_mutex_handle(self._engine_mutex)
+        self._engine_mutex = None
 
     async def _close_peer(self, client_id: str):
+        self._pending_ice.pop(client_id, None)
         fs = self.file_sessions.pop(client_id, None)
         if fs:
             try:
@@ -1178,14 +1474,60 @@ class HostEngine:
                 except Exception:
                     pass
 
-        if not self.peers:
+        if not self.peers and not self._stop_flag:
             # Stay awake in system-standby mode (monitor may sleep, CPU/network stay online)
             set_prevent_sleep(True, display_required=False)
 
     def _run_thread(self):
         self._loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self._loop)
-        self._loop.run_until_complete(self._loop_forever())
+        try:
+            self._loop.run_until_complete(self._loop_forever())
+        finally:
+            try:
+                self._loop.run_until_complete(self._shutdown())
+            except Exception:
+                pass
+            try:
+                self._loop.close()
+            except Exception:
+                pass
+
+    async def _worker_stop_event_watcher(self):
+        """Poll Global\\TouchDeskWorkerStop_v1 so TouchDeskService stops --worker gracefully."""
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPWSTR]
+        k32.OpenEventW.restype = wintypes.HANDLE
+        k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        k32.WaitForSingleObject.restype = wintypes.DWORD
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        SYNCHRONIZE = 0x00100000
+        WAIT_OBJECT_0 = 0x00000000
+
+        h_evt = None
+        try:
+            while not self._stop_flag:
+                if not h_evt:
+                    h_evt = k32.OpenEventW(SYNCHRONIZE, False, WORKER_STOP_EVENT_NAME)
+                if h_evt and k32.WaitForSingleObject(h_evt, 0) == WAIT_OBJECT_0:
+                    self._stop_flag = True
+                    ws = self._active_ws
+                    if ws is not None:
+                        try:
+                            await ws.close()
+                        except Exception:
+                            pass
+                    break
+                await asyncio.sleep(0.25)
+        except asyncio.CancelledError:
+            return
+        finally:
+            if h_evt:
+                try:
+                    k32.CloseHandle(h_evt)
+                except Exception:
+                    pass
 
     async def _heartbeat_loop(self, ws):
         try:
@@ -1200,15 +1542,18 @@ class HostEngine:
             return
 
     def _fetch_ice_servers_http(self) -> list[dict[str, Any]]:
-        """Fallback HTTP fetch of /api/ice so TURN credentials never expire on long-running hosts."""
+        """Authenticated HTTP fetch of /api/ice so TURN credentials never expire on long-running hosts."""
         import urllib.request
 
+        device_id = str(self.cfg.get("device_id") or "").replace(" ", "").strip()
+        host_token = str(self.cfg.get("host_token") or "").strip()
         signal_url = str(self.cfg.get("signal_url") or DEFAULT_SIGNAL_URL).rstrip("/")
         http_base = re.sub(r"^wss://", "https://", re.sub(r"^ws://", "http://", signal_url, flags=re.I), flags=re.I)
-        req = urllib.request.Request(
-            f"{http_base}/api/ice",
-            headers={"User-Agent": f"TouchDesk-Host/{APP_VERSION}"},
-        )
+        headers = {"User-Agent": f"TouchDesk-Host/{APP_VERSION}"}
+        if host_token:
+            headers["Authorization"] = f"Bearer {host_token}"
+        query = f"?roomId={urllib.parse.quote(device_id, safe='')}" if device_id else ""
+        req = urllib.request.Request(f"{http_base}/api/ice{query}", headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=5) as resp:
                 data = json.loads(resp.read().decode("utf-8", errors="replace"))
@@ -1220,8 +1565,10 @@ class HostEngine:
 
     async def _loop_forever(self):
         device_id = str(self.cfg["device_id"]).replace(" ", "").strip()
+        host_token = str(self.cfg.get("host_token") or "").strip()
         signal_url = str(self.cfg.get("signal_url") or DEFAULT_SIGNAL_URL).rstrip("/")
-        ws_url = f"{signal_url}/ws/room/{device_id}?role=host"
+        token_qs = f"&hostToken={urllib.parse.quote(host_token, safe='')}" if host_token else ""
+        ws_url = f"{signal_url}/ws/room/{device_id}?role=host{token_qs}"
 
         # Keep unattended Windows host awake (system required; display allowed to turn off when idle)
         set_prevent_sleep(True, display_required=False)
@@ -1230,61 +1577,110 @@ class HostEngine:
         get_or_create_otp()
         backoff = 1.0
 
-        while not self._stop_flag:
-            self.on_status("connecting", MESSAGES["status"]["connecting"])
-            hb_task: Optional[asyncio.Task] = None
-            try:
-                async with websockets.connect(ws_url, ping_interval=15, ping_timeout=10) as ws:
-                    backoff = 1.0
-                    self.on_status("ready", MESSAGES["status"]["ready"])
+        stop_watcher_task: Optional[asyncio.Task] = None
+        if self._watch_stop_event:
+            stop_watcher_task = asyncio.create_task(self._worker_stop_event_watcher())
 
-                    try:
-                        macs, bcast = await asyncio.to_thread(discover_local_macs)
-                        self._local_macs = macs
-                        self._broadcast_ip = bcast
-                    except Exception:
-                        self._local_macs = []
-                        self._broadcast_ip = "255.255.255.255"
+        try:
+            while not self._stop_flag:
+                self.on_status("connecting", MESSAGES["status"]["connecting"])
+                hb_task: Optional[asyncio.Task] = None
+                try:
+                    async with websockets.connect(ws_url, ping_interval=15, ping_timeout=10) as ws:
+                        self._active_ws = ws
+                        backoff = 1.0
+                        self.on_status("ready", MESSAGES["status"]["ready"])
 
-                    await ws.send(
-                        json.dumps(
-                            {
-                                "type": "host_hello",
-                                "macAddresses": self._local_macs,
-                                "broadcastIp": self._broadcast_ip,
-                                "hostname": socket.gethostname(),
-                                "version": APP_VERSION,
-                            }
-                        )
-                    )
-
-                    hb_task = asyncio.create_task(self._heartbeat_loop(ws))
-
-                    async for raw in ws:
-                        if self._stop_flag:
-                            break
-                        if not isinstance(raw, str):
-                            continue
                         try:
-                            msg = json.loads(raw)
+                            macs, bcast = await asyncio.to_thread(discover_local_macs)
+                            self._local_macs = macs
+                            self._broadcast_ip = bcast
                         except Exception:
-                            continue
-                        await self._handle_signal(ws, msg)
-            except Exception:
-                if not self._stop_flag:
-                    self.on_status("connecting", MESSAGES["status"]["reconnecting"])
-                    jitter = random.uniform(0.0, 0.4)
-                    await asyncio.sleep(min(6.0, backoff) + jitter)
-                    backoff = min(6.0, backoff * 1.8)
-            finally:
-                if hb_task is not None:
-                    hb_task.cancel()
+                            self._local_macs = []
+                            self._broadcast_ip = "255.255.255.255"
+
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "host_hello",
+                                    "macAddresses": self._local_macs,
+                                    "broadcastIp": self._broadcast_ip,
+                                    "hostname": socket.gethostname(),
+                                    "version": APP_VERSION,
+                                }
+                            )
+                        )
+
+                        hb_task = asyncio.create_task(self._heartbeat_loop(ws))
+
+                        async for raw in ws:
+                            if self._stop_flag:
+                                break
+                            if not isinstance(raw, str):
+                                continue
+                            try:
+                                msg = json.loads(raw)
+                            except Exception:
+                                continue
+                            await self._handle_signal(ws, msg)
+                except Exception:
+                    if not self._stop_flag:
+                        self.on_status("connecting", MESSAGES["status"]["reconnecting"])
+                        jitter = random.uniform(0.0, 0.4)
+                        await asyncio.sleep(min(6.0, backoff) + jitter)
+                        backoff = min(6.0, backoff * 1.8)
+                finally:
+                    self._active_ws = None
+                    if hb_task is not None:
+                        hb_task.cancel()
+        finally:
+            if stop_watcher_task is not None:
+                stop_watcher_task.cancel()
+
+    async def _add_ice_candidate_safe(self, pc: RTCPeerConnection, cand_dict: dict) -> None:
+        if not isinstance(cand_dict, dict) or not cand_dict.get("candidate"):
+            return
+        try:
+            c = candidate_from_sdp(cand_dict["candidate"].split(":", 1)[-1])
+            c.sdpMid = cand_dict.get("sdpMid")
+            c.sdpMLineIndex = cand_dict.get("sdpMLineIndex")
+            await pc.addIceCandidate(c)
+        except Exception:
+            pass
 
     async def _handle_signal(self, ws, msg: dict):
         mtype = msg.get("type")
-        client_id = str(msg.get("fromClientId") or "default")
+        client_id = str(msg.get("fromClientId") or msg.get("clientId") or "default")
 
-        if mtype in ("client_left", "pong"):
+        if mtype == "pong":
+            return
+
+        if mtype == "client_joined":
+            nonce = self.security.issue_nonce(client_id)
+            try:
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "auth_challenge",
+                            "targetClientId": client_id,
+                            "authNonce": nonce,
+                        }
+                    )
+                )
+            except Exception:
+                pass
+            return
+
+        if mtype == "client_left":
+            self._pending_ice.pop(client_id, None)
+            old_auth = self._auth_tasks.pop(client_id, None)
+            if old_auth and not old_auth.done():
+                old_auth.cancel()
+            pc = self.peers.get(client_id)
+            if pc is not None and pc.connectionState != "connected":
+                await self._close_peer(client_id)
+                if not self.peers:
+                    self.on_status("ready", MESSAGES["status"]["ready"])
             return
 
         if mtype == "host_registered":
@@ -1316,17 +1712,40 @@ class HostEngine:
             return
 
         if mtype == "auth_offer":
+            prev_task = self._auth_tasks.pop(client_id, None)
+            if prev_task and not prev_task.done():
+                prev_task.cancel()
+            task = asyncio.create_task(self._handle_auth_offer(ws, msg, client_id))
+            self._auth_tasks[client_id] = task
+            task.add_done_callback(lambda _t, cid=client_id: self._auth_tasks.pop(cid, None))
+            return
+
+        if mtype == "ice":
+            cand_dict = msg.get("candidate")
+            if not isinstance(cand_dict, dict) or not cand_dict.get("candidate"):
+                return
+            pc = self.peers.get(client_id)
+            if pc is not None and pc.remoteDescription is not None:
+                await self._add_ice_candidate_safe(pc, cand_dict)
+            else:
+                q = self._pending_ice.setdefault(client_id, [])
+                if len(q) < 32:
+                    q.append(cand_dict)
+
+    async def _handle_auth_offer(self, ws, msg: dict, client_id: str):
+        try:
             latest_cfg = load_or_create_config()
             self.cfg.update(latest_cfg)
             device_id = str(self.cfg["device_id"]).replace(" ", "").strip()
             current_otp = get_or_create_otp()
 
-            auth_nonce = str(msg.get("authNonce") or self._room_auth_nonce or "")
+            auth_nonce = str(msg.get("authNonce") or "")
             password_hash = str(msg.get("passwordHash") or "")
             legacy_password = str(msg.get("password") or "")
             client_device_id = str(msg.get("clientDeviceId") or "")
             client_name = str(msg.get("clientName") or "Web Client")
-            client_key = client_device_id or client_id
+            # Rate-limit on Worker-injected clientIpHash (NEVER client-supplied clientDeviceId)
+            client_ip_hash = str(msg.get("clientIpHash") or client_id)
 
             decision, mode_or_reason, err_msg = self.security.verify_auth(
                 cfg=latest_cfg,
@@ -1336,7 +1755,8 @@ class HostEngine:
                 password_hash=password_hash,
                 legacy_password=legacy_password,
                 client_device_id=client_device_id,
-                client_key=client_key,
+                client_key=client_ip_hash,
+                nonce_client_id=client_id,
             )
 
             if decision == "denied":
@@ -1399,7 +1819,11 @@ class HostEngine:
                         self._dynamic_ice_raw = fresh_ice
                         self._dynamic_ice_fetched_at = time.time()
                 ice_source = self._dynamic_ice_raw
-            rtc_config = RTCConfiguration(iceServers=_convert_ice_servers(ice_source, latest_cfg))
+
+            force_relay = bool(msg.get("forceRelay", False))
+            rtc_config = RTCConfiguration(
+                iceServers=_convert_ice_servers(ice_source, latest_cfg, force_relay=force_relay)
+            )
             pc = RTCPeerConnection(configuration=rtc_config)
             self.peers[client_id] = pc
             self.session_auth_modes[client_id] = mode_or_reason
@@ -1599,15 +2023,113 @@ class HostEngine:
                         asyncio.create_task(_do_clip_set_img())
                         return
 
+                    if ptype == "clipboard_img_start":
+                        tid = str(payload.get("transferId") or "").strip()[:32]
+                        total_chunks = max(1, min(512, int(payload.get("totalChunks") or 1)))
+                        if tid:
+                            # Prune stale incomplete clipboard buffers (> 30s) or cap at 4
+                            now_m = time.monotonic()
+                            for k in list(self._clip_img_buffers.keys()):
+                                if (now_m - self._clip_img_buffers[k].get("createdAt", 0.0)) > 30.0:
+                                    self._clip_img_buffers.pop(k, None)
+                            while len(self._clip_img_buffers) >= 4:
+                                self._clip_img_buffers.pop(next(iter(self._clip_img_buffers)), None)
+                            self._clip_img_buffers[tid] = {
+                                "chunks": {},
+                                "totalChunks": total_chunks,
+                                "totalLen": 0,
+                                "createdAt": now_m,
+                            }
+                        return
+
+                    if ptype == "clipboard_img_chunk":
+                        tid = str(payload.get("transferId") or "").strip()[:32]
+                        buf = self._clip_img_buffers.get(tid)
+                        if buf is not None:
+                            idx = int(payload.get("index") or 0)
+                            chunk_str = str(payload.get("data") or "")
+                            if 0 <= idx < buf["totalChunks"] and (buf["totalLen"] + len(chunk_str)) <= CLIPBOARD_IMG_MAX_B64_CHARS:
+                                if idx not in buf["chunks"]:
+                                    buf["totalLen"] += len(chunk_str)
+                                buf["chunks"][idx] = chunk_str
+                        return
+
+                    if ptype == "clipboard_img_end":
+                        tid = str(payload.get("transferId") or "").strip()[:32]
+                        buf = self._clip_img_buffers.pop(tid, None)
+                        if buf is not None:
+                            ordered = [buf["chunks"].get(i, "") for i in range(buf["totalChunks"])]
+                            full_b64 = "".join(ordered)
+
+                            async def _do_clip_set_chunked_img(img_data: str = full_b64):
+                                ok = await asyncio.to_thread(set_clipboard_image_png_b64, img_data) if img_data else False
+                                try:
+                                    if channel.readyState == "open":
+                                        channel.send(json.dumps({"type": "clipboard_ack", "kind": "image", "ok": ok}))
+                                except Exception:
+                                    pass
+
+                            asyncio.create_task(_do_clip_set_chunked_img())
+                        return
+
                     if ptype == "clipboard_get":
 
                         async def _do_clip_get():
                             img_b64 = await asyncio.to_thread(get_clipboard_image_png_b64)
                             if img_b64:
-                                reply = {"type": "clipboard_data", "kind": "image", "imageBase64": img_b64, "text": ""}
-                            else:
-                                txt = await asyncio.to_thread(get_clipboard_text)
-                                reply = {"type": "clipboard_data", "kind": "text", "text": txt}
+                                try:
+                                    if len(img_b64) <= CLIPBOARD_IMG_CHUNK_CHARS:
+                                        if channel.readyState == "open":
+                                            channel.send(
+                                                json.dumps(
+                                                    {
+                                                        "type": "clipboard_data",
+                                                        "kind": "image",
+                                                        "imageBase64": img_b64,
+                                                        "text": "",
+                                                    }
+                                                )
+                                            )
+                                    else:
+                                        tid = secrets.token_hex(6)
+                                        total_chunks = (len(img_b64) + CLIPBOARD_IMG_CHUNK_CHARS - 1) // CLIPBOARD_IMG_CHUNK_CHARS
+                                        if channel.readyState != "open":
+                                            return
+                                        channel.send(
+                                            json.dumps(
+                                                {
+                                                    "type": "clipboard_img_start",
+                                                    "transferId": tid,
+                                                    "totalChunks": total_chunks,
+                                                    "totalSize": len(img_b64),
+                                                }
+                                            )
+                                        )
+                                        for idx in range(total_chunks):
+                                            if channel.readyState != "open":
+                                                return
+                                            while getattr(channel, "bufferedAmount", 0) > 131072 and channel.readyState == "open":
+                                                await asyncio.sleep(0.008)
+                                            part = img_b64[idx * CLIPBOARD_IMG_CHUNK_CHARS : (idx + 1) * CLIPBOARD_IMG_CHUNK_CHARS]
+                                            channel.send(
+                                                json.dumps(
+                                                    {
+                                                        "type": "clipboard_img_chunk",
+                                                        "transferId": tid,
+                                                        "index": idx,
+                                                        "data": part,
+                                                    }
+                                                )
+                                            )
+                                            await asyncio.sleep(0)
+                                        if channel.readyState == "open":
+                                            channel.send(json.dumps({"type": "clipboard_img_end", "transferId": tid}))
+                                except Exception:
+                                    pass
+                                return
+
+                            txt = await asyncio.to_thread(get_clipboard_text)
+                            reply = {"type": "clipboard_data", "kind": "text", "text": txt}
                             try:
                                 if channel.readyState == "open":
                                     channel.send(json.dumps(reply))
@@ -1619,41 +2141,51 @@ class HostEngine:
 
                     if ptype == "set_privacy_curtain":
                         want_curtain = bool(payload.get("enabled", False))
-                        actual = self.privacy_curtain.set_enabled(want_curtain)
-                        ok = actual == want_curtain
-                        if actual:
-                            self.on_status("connected", MESSAGES["status"]["privacy_active"])
-                        else:
-                            self.on_status("connected", MESSAGES["status"]["connected"])
-                        try:
-                            channel.send(
-                                json.dumps(
-                                    {
-                                        "type": "privacy_curtain_state",
-                                        "enabled": actual,
-                                        "ok": ok,
-                                    }
-                                )
-                            )
-                        except Exception:
-                            pass
+
+                        async def _do_privacy_curtain():
+                            actual = await asyncio.to_thread(self.privacy_curtain.set_enabled, want_curtain)
+                            ok = actual == want_curtain
+                            if actual:
+                                self.on_status("connected", MESSAGES["status"]["privacy_active"])
+                            else:
+                                self.on_status("connected", MESSAGES["status"]["connected"])
+                            try:
+                                if channel.readyState == "open":
+                                    channel.send(
+                                        json.dumps(
+                                            {
+                                                "type": "privacy_curtain_state",
+                                                "enabled": actual,
+                                                "ok": ok,
+                                            }
+                                        )
+                                    )
+                            except Exception:
+                                pass
+
+                        asyncio.create_task(_do_privacy_curtain())
                         return
 
                     if ptype == "set_host_input_lock":
                         want_lock = bool(payload.get("locked", payload.get("enabled", False)))
-                        ok = set_host_input_lock(want_lock)
-                        try:
-                            channel.send(
-                                json.dumps(
-                                    {
-                                        "type": "host_input_lock_state",
-                                        "locked": want_lock if ok else False,
-                                        "ok": ok,
-                                    }
-                                )
-                            )
-                        except Exception:
-                            pass
+
+                        async def _do_input_lock():
+                            ok = await asyncio.to_thread(set_host_input_lock, want_lock)
+                            try:
+                                if channel.readyState == "open":
+                                    channel.send(
+                                        json.dumps(
+                                            {
+                                                "type": "host_input_lock_state",
+                                                "locked": want_lock if ok else False,
+                                                "ok": ok,
+                                            }
+                                        )
+                                    )
+                            except Exception:
+                                pass
+
+                        asyncio.create_task(_do_input_lock())
                         return
 
                     if ptype == "remote_action":
@@ -1685,6 +2217,12 @@ class HostEngine:
 
             offer = RTCSessionDescription(sdp=offer_sdp, type="offer")
             await pc.setRemoteDescription(offer)
+
+            # Flush any early trickle ICE candidates that arrived before setRemoteDescription
+            buffered_ice = self._pending_ice.pop(client_id, [])
+            for cand_dict in buffered_ice:
+                await self._add_ice_candidate_safe(pc, cand_dict)
+
             answer = await pc.createAnswer()
             await pc.setLocalDescription(answer)
 
@@ -1708,18 +2246,13 @@ class HostEngine:
                     }
                 )
             )
+        except asyncio.CancelledError:
             return
-
-        if mtype == "ice" and client_id in self.peers:
-            cand_dict = msg.get("candidate")
-            if isinstance(cand_dict, dict) and cand_dict.get("candidate"):
-                try:
-                    c = candidate_from_sdp(cand_dict["candidate"].split(":", 1)[-1])
-                    c.sdpMid = cand_dict.get("sdpMid")
-                    c.sdpMLineIndex = cand_dict.get("sdpMLineIndex")
-                    await self.peers[client_id].addIceCandidate(c)
-                except Exception:
-                    pass
+        except Exception:
+            try:
+                await self._close_peer(client_id)
+            except Exception:
+                pass
 
 
 # ==================== Minimalist Monochrome Tkinter GUI + System Tray ====================
@@ -1740,6 +2273,7 @@ class TouchDeskHostApp:
             save_config(self.cfg)
         self.tray_icon: Optional[pystray.Icon] = None
         self._checking_update = False
+        self._pending_update: Optional[dict] = None
         self._active_approval_req_id: Optional[str] = None
         self._current_otp = get_or_create_otp()
 
@@ -1769,7 +2303,10 @@ class TouchDeskHostApp:
                 on_approval_request=self._on_in_process_approval,
                 on_otp_rotated=self._on_otp_rotated,
             )
-            self.engine.start()
+            if not self.engine.start():
+                self.engine = None
+                self.service_mode = True
+                self._update_status_ui("#16A34A", MESSAGES["status"]["service_active"])
 
         self._start_tray()
         self._schedule_auto_service_setup()
@@ -2280,7 +2817,7 @@ class TouchDeskHostApp:
                 return
             remaining[0] -= 1
             if remaining[0] <= 0:
-                _finish("rejected")
+                _finish("timeout")
                 return
             body_var.set(
                 MESSAGES["dialogs"]["approval_body"].format(
@@ -2474,9 +3011,9 @@ class TouchDeskHostApp:
 
     def _handle_update_result(self, res: dict, silent: bool):
         self._checking_update = False
-        self.update_btn.config(state="normal", text=MESSAGES["buttons"]["check_update"])
 
         if not res.get("ok"):
+            self.update_btn.config(state="normal", text=MESSAGES["buttons"]["check_update"])
             if not silent:
                 messagebox.showerror(
                     MESSAGES["dialogs"]["update_error_title"],
@@ -2488,15 +3025,25 @@ class TouchDeskHostApp:
         if res.get("has_update"):
             latest = str(res.get("latest_version") or "")
             download_url = str(res.get("download_url") or "")
+            asset_name = str(res.get("asset_name") or "")
+            sha256_url = str(res.get("sha256_url") or "")
+            self._pending_update = res
+            badge_text = MESSAGES["buttons"]["update_available_badge"].format(version=latest)
+            self.update_btn.config(state="normal", text=badge_text)
+            if silent:
+                # Non-intrusive badge update only; never pop a blocking modal during silent startup check
+                return
             confirmed = messagebox.askyesno(
                 MESSAGES["dialogs"]["update_available_title"],
                 MESSAGES["dialogs"]["update_available_body"].format(latest=latest, current=APP_VERSION),
                 parent=self.root,
             )
             if confirmed and download_url:
-                self._apply_update_async(download_url, latest)
+                self._apply_update_async(download_url, latest, asset_name, sha256_url)
             return
 
+        self._pending_update = None
+        self.update_btn.config(state="normal", text=MESSAGES["buttons"]["check_update"])
         if not silent:
             messagebox.showinfo(
                 MESSAGES["dialogs"]["up_to_date_title"],
@@ -2504,12 +3051,23 @@ class TouchDeskHostApp:
                 parent=self.root,
             )
 
-    def _apply_update_async(self, download_url: str, target_version: str):
+    def _apply_update_async(
+        self,
+        download_url: str,
+        target_version: str,
+        asset_name: str = "",
+        sha256_url: str = "",
+    ):
         self._checking_update = True
         self.update_btn.config(state="disabled", text=MESSAGES["buttons"]["updating"])
 
         def _worker():
-            ok, err_msg = download_and_apply_update(download_url, target_version)
+            ok, err_msg = download_and_apply_update(
+                download_url,
+                target_version,
+                asset_name=asset_name,
+                sha256_url=sha256_url,
+            )
 
             def _finish():
                 self._checking_update = False
@@ -2550,7 +3108,7 @@ class TouchDeskHostApp:
         self.root.focus_force()
 
     def quit_app(self):
-        set_prevent_sleep(False)
+        # HostEngine.stop() runs _shutdown() -> set_prevent_sleep(False) on the engine thread
         if self.engine:
             self.engine.stop()
         if self.tray_icon:
@@ -2566,10 +3124,16 @@ class TouchDeskHostApp:
 
 
 def acquire_single_instance_mutex():
-    """Prevent multiple TouchDesk Host instances from fighting over the same Device ID."""
+    """Prevent multiple TouchDesk Host GUI instances from opening simultaneously."""
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPWSTR]
+    kernel32.CreateMutexW.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
     mutex = kernel32.CreateMutexW(None, False, "Local\\TouchDeskHostSingleInstance_v1")
     if ctypes.get_last_error() == 183:
+        if mutex:
+            kernel32.CloseHandle(mutex)
         user32.MessageBoxW(
             0,
             MESSAGES["dialogs"]["already_running_body"],
@@ -2582,9 +3146,13 @@ def acquire_single_instance_mutex():
 
 def run_headless_system_worker():
     """Headless SYSTEM worker launched in active Console Session by TouchDeskService."""
+    engine_mutex = acquire_global_engine_mutex()
+    if engine_mutex is None:
+        return
     switch_to_input_desktop()
     cfg = load_or_create_config()
-    engine = HostEngine(cfg, lambda _state, _text: None)
+    engine = HostEngine(cfg, lambda _state, _text: None, watch_stop_event=True)
+    engine._engine_mutex = engine_mutex
     engine._run_thread()
 
 
@@ -2639,23 +3207,29 @@ def run_smoke_test() -> int:
     import aiortc
     import PIL
 
-    assert APP_VERSION == "1.2.2", f"Expected APP_VERSION 1.2.2, got {APP_VERSION!r}"
+    assert APP_VERSION == "1.2.3", f"Expected APP_VERSION 1.2.3, got {APP_VERSION!r}"
     assert isinstance(MESSAGES, dict) and "window" in MESSAGES and "errors" in MESSAGES
     assert callable(updater.check_for_update)
+    assert callable(updater.build_self_update_ps1)
+    assert callable(updater.verify_sha256_manifest)
     assert callable(clipboard_win32.get_clipboard_text)
     assert callable(clipboard_win32.get_clipboard_image_png_b64)
     assert callable(clipboard_win32.set_clipboard_image_png_b64)
     assert callable(win_service.switch_to_input_desktop)
     assert callable(win_service.install_boot_task)
     assert callable(win_service.run_boot_bootstrap)
+    assert callable(win_service.harden_program_data_acl)
     assert hasattr(audio_loopback, "WasapiLoopbackAudioTrack")
     assert hasattr(file_transfer, "FileTransferSession")
+    assert callable(file_transfer._is_path_allowed)
     assert hasattr(security_manager, "SecurityManager")
+    assert hasattr(security_manager.SecurityManager, "issue_nonce")
+    assert hasattr(security_manager.SecurityManager, "consume_nonce")
     assert callable(security_manager.send_wol_magic_packets)
     assert hasattr(privacy_curtain, "PrivacyCurtainManager")
     assert callable(privacy_curtain.execute_remote_action)
     assert av is not None and np is not None and aiortc is not None and mss is not None and PIL is not None
-    assert messages.APP_VERSION == "1.2.2"
+    assert messages.APP_VERSION == "1.2.3"
     _emit_smoke_test_line(f"SMOKE_TEST_OK v{APP_VERSION}")
     return 0
 
@@ -2666,9 +3240,8 @@ if __name__ == "__main__":
 
     if "--boot" in sys.argv:
         try:
+            # Never spawn a worker in Session 0; only ensure TouchDeskService is running
             run_boot_bootstrap()
-            if not is_service_running():
-                run_headless_system_worker()
         except Exception:
             import traceback
             (PROGRAM_DATA_DIR / "boot_crash.log").write_text(traceback.format_exc(), encoding="utf-8")

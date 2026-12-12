@@ -17,6 +17,7 @@ export interface TouchSurfaceHandle {
 
 interface TouchSurfaceProps {
   isDemo: boolean;
+  videoMode?: 'canvas' | 'video';
   mouseMode: MouseMode;
   fitMode: FitMode;
   remoteWidth: number;
@@ -26,6 +27,7 @@ interface TouchSurfaceProps {
   onCursorMove?: (normX: number, normY: number) => void;
   onMousePacket: (packet: MouseInputPacket) => void;
   onGestureToast?: (label: string) => void;
+  onTouchActiveChange?: (active: boolean) => void;
 }
 
 interface TouchGestureState {
@@ -47,6 +49,7 @@ export const TouchSurface = forwardRef<TouchSurfaceHandle, TouchSurfaceProps>(
   (
     {
       isDemo,
+      videoMode,
       mouseMode,
       fitMode,
       remoteWidth,
@@ -56,6 +59,7 @@ export const TouchSurface = forwardRef<TouchSurfaceHandle, TouchSurfaceProps>(
       onCursorMove,
       onMousePacket,
       onGestureToast,
+      onTouchActiveChange,
     },
     ref
   ) => {
@@ -63,19 +67,28 @@ export const TouchSurface = forwardRef<TouchSurfaceHandle, TouchSurfaceProps>(
     const videoRef = useRef<HTMLVideoElement | null>(null);
     const stageRef = useRef<HTMLDivElement | null>(null);
     const panLayerRef = useRef<HTMLDivElement | null>(null);
+    const activeVideoMode: 'canvas' | 'video' = videoMode ?? (isDemo ? 'canvas' : 'video');
 
     const getMediaRect = useCallback(() => {
-      const c = canvasRef.current;
-      const v = videoRef.current;
-      if (c && c.style.display !== 'none') return c.getBoundingClientRect();
-      if (v && v.style.display !== 'none') return v.getBoundingClientRect();
-      return (c ?? v)?.getBoundingClientRect() ?? null;
-    }, []);
+      const active = activeVideoMode === 'canvas' ? canvasRef.current : videoRef.current;
+      return active?.getBoundingClientRect() ?? null;
+    }, [activeVideoMode]);
 
     // Remote coordinate cursor state (0..remoteWidth, 0..remoteHeight)
     const cursorRef = useRef({ x: remoteWidth / 2, y: remoteHeight / 2 });
     const [screenCursor, setScreenCursor] = useState({ x: 320, y: 240 });
     const [isDragLock, setIsDragLock] = useState(false);
+    const leftPressedRef = useRef(false);
+    const touchActiveRef = useRef(false);
+
+    const setTouchActive = useCallback(
+      (active: boolean) => {
+        if (touchActiveRef.current === active) return;
+        touchActiveRef.current = active;
+        onTouchActiveChange?.(active);
+      },
+      [onTouchActiveChange]
+    );
 
     const gestureRef = useRef<TouchGestureState>({
       mode: 'none',
@@ -204,21 +217,32 @@ export const TouchSurface = forwardRef<TouchSurfaceHandle, TouchSurfaceProps>(
     );
 
     // ==================== Touch Events (iPad / Tablet / Mobile) ====================
+    const releaseLeftButtonIfHeld = useCallback(() => {
+      if (!leftPressedRef.current) return;
+      leftPressedRef.current = false;
+      onMousePacket({
+        type: 'up',
+        button: 'left',
+        x: cursorRef.current.x,
+        y: cursorRef.current.y,
+      });
+      setIsDragLock(false);
+    }, [onMousePacket]);
+
     const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
       e.preventDefault();
       const g = gestureRef.current;
       const now = performance.now();
+      setTouchActive(true);
 
       if (e.touches.length === 2) {
-        // Release any active drag lock before switching to 2-finger gesture
-        if (g.mode === 'double-drag') {
-          onMousePacket({
-            type: 'up',
-            button: 'left',
-            x: cursorRef.current.x,
-            y: cursorRef.current.y,
-          });
-          setIsDragLock(false);
+        // Release any active drag lock or Direct Touch 1-finger press before switching to 2-finger gesture
+        if (
+          g.mode === 'double-drag' ||
+          (g.mode === 'single' && mouseMode === 'direct') ||
+          leftPressedRef.current
+        ) {
+          releaseLeftButtonIfHeld();
         }
         const midY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
         g.mode = 'two-finger';
@@ -243,6 +267,7 @@ export const TouchSurface = forwardRef<TouchSurfaceHandle, TouchSurfaceProps>(
           syncScreenCursorFromRemote();
           notifyCursorNorm(remotePos.x, remotePos.y);
           g.mode = 'single';
+          leftPressedRef.current = true;
           onMousePacket({ type: 'move', x: remotePos.x, y: remotePos.y });
           onMousePacket({ type: 'down', button: 'left', x: remotePos.x, y: remotePos.y });
           setIsDragLock(true);
@@ -256,6 +281,7 @@ export const TouchSurface = forwardRef<TouchSurfaceHandle, TouchSurfaceProps>(
         if (timeSinceLastTap < 310 && distFromLastTap < 42) {
           g.mode = 'double-drag';
           g.lastTapTime = 0;
+          leftPressedRef.current = true;
           setIsDragLock(true);
           onMousePacket({
             type: 'down',
@@ -327,30 +353,20 @@ export const TouchSurface = forwardRef<TouchSurfaceHandle, TouchSurfaceProps>(
           onGestureToast?.(MESSAGES.gestures.toasts.rightClick);
         }
         g.mode = 'none';
+        setTouchActive(false);
         return;
       }
 
       if (e.touches.length === 0) {
+        setTouchActive(false);
         if (mouseMode === 'direct') {
-          onMousePacket({
-            type: 'up',
-            button: 'left',
-            x: cursorRef.current.x,
-            y: cursorRef.current.y,
-          });
-          setIsDragLock(false);
+          releaseLeftButtonIfHeld();
           g.mode = 'none';
           return;
         }
 
         if (g.mode === 'double-drag') {
-          onMousePacket({
-            type: 'up',
-            button: 'left',
-            x: cursorRef.current.x,
-            y: cursorRef.current.y,
-          });
-          setIsDragLock(false);
+          releaseLeftButtonIfHeld();
           g.mode = 'none';
           return;
         }
@@ -367,8 +383,38 @@ export const TouchSurface = forwardRef<TouchSurfaceHandle, TouchSurfaceProps>(
       }
     };
 
+    const handleTouchCancel = (e: React.TouchEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      // Never emit a click on touchcancel; always release any held left button cleanly
+      releaseLeftButtonIfHeld();
+      gestureRef.current.mode = 'none';
+      setTouchActive(false);
+    };
+
     // ==================== Desktop Pointer / Mouse Fallback ====================
     const mouseDownRef = useRef(false);
+    const mouseDownButtonRef = useRef<'left' | 'right' | 'middle'>('left');
+
+    useEffect(() => {
+      const releaseStuckMouse = () => {
+        if (!mouseDownRef.current) return;
+        mouseDownRef.current = false;
+        onMousePacket({
+          type: 'up',
+          button: mouseDownButtonRef.current,
+          x: cursorRef.current.x,
+          y: cursorRef.current.y,
+        });
+      };
+      window.addEventListener('mouseup', releaseStuckMouse);
+      window.addEventListener('blur', releaseStuckMouse);
+      return () => {
+        window.removeEventListener('mouseup', releaseStuckMouse);
+        window.removeEventListener('blur', releaseStuckMouse);
+        releaseStuckMouse();
+        releaseLeftButtonIfHeld();
+      };
+    }, [onMousePacket, releaseLeftButtonIfHeld]);
 
     const handleMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
       const remotePos = clientToRemote(e.clientX, e.clientY);
@@ -386,6 +432,7 @@ export const TouchSurface = forwardRef<TouchSurfaceHandle, TouchSurfaceProps>(
       syncScreenCursorFromRemote();
       notifyCursorNorm(remotePos.x, remotePos.y);
       const button = e.button === 2 ? 'right' : e.button === 1 ? 'middle' : 'left';
+      mouseDownButtonRef.current = button;
       onMousePacket({ type: 'down', button, x: remotePos.x, y: remotePos.y });
     };
 
@@ -414,7 +461,7 @@ export const TouchSurface = forwardRef<TouchSurfaceHandle, TouchSurfaceProps>(
         onTouchStart={handleTouchStart}
         onTouchMove={handleTouchMove}
         onTouchEnd={handleTouchEnd}
-        onTouchCancel={handleTouchEnd}
+        onTouchCancel={handleTouchCancel}
         onMouseMove={handleMouseMove}
         onMouseDown={handleMouseDown}
         onMouseUp={handleMouseUp}
@@ -432,14 +479,14 @@ export const TouchSurface = forwardRef<TouchSurfaceHandle, TouchSurfaceProps>(
           <canvas
             ref={canvasRef}
             className={`remote-canvas fit-${fitMode}`}
-            style={{ display: isDemo ? 'block' : 'none' }}
+            style={{ display: activeVideoMode === 'canvas' ? 'block' : 'none' }}
             width={remoteWidth}
             height={remoteHeight}
           />
           <video
             ref={videoRef}
             className={`remote-canvas fit-${fitMode}`}
-            style={{ display: isDemo ? 'none' : 'block' }}
+            style={{ display: activeVideoMode === 'video' ? 'block' : 'none' }}
             autoPlay
             playsInline
             muted

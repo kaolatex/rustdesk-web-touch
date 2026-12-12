@@ -1,16 +1,16 @@
 /**
- * TouchDesk v1.2.1 — Global WebRTC Signaling, Dynamic TURN Relay, Presence & Wake-on-LAN Worker
+ * TouchDesk v1.2.3 — Global WebRTC Signaling, Dynamic TURN Relay, Presence & Wake-on-LAN Worker
  * Cloudflare Workers + Durable Objects (Hibernation WebSocket API)
  *
  * Endpoints:
- *   GET  /                                  -> Service status & endpoint directory
- *   GET  /api/ice                           -> Dynamic STUN + Cloudflare Calls / Custom TURN credentials
- *   GET  /api/presence/<deviceId>           -> Live host online state, lastSeenAt, hostname & WoL capability
- *   POST /api/wol/<deviceId>                -> Relay Wake-on-LAN Magic Packet via online same-LAN peer host
- *   WS   /ws/room/<deviceId>?role=host|client -> Signaling room with ICE injection & heartbeat presence
+ *   GET  /                                                -> Service status & endpoint directory
+ *   GET  /api/ice?roomId=<id> (Bearer hostToken)          -> Authenticated STUN + Cloudflare Calls / Custom TURN credentials
+ *   GET  /api/presence/<deviceId> (Bearer hostToken)      -> Authenticated live host online state, lastSeenAt, hostname & WoL capability
+ *   POST /api/wol/<deviceId>                              -> Rate-limited Wake-on-LAN Magic Packet relay via online same-LAN peer host
+ *   WS   /ws/room/<deviceId>?role=host|client             -> Signaling room with hostToken auth, ICE injection & heartbeat presence
  */
 
-const WORKER_VERSION = '1.2.2';
+const WORKER_VERSION = '1.2.3';
 
 const BASE_STUN_SERVERS = [
   { urls: 'stun:stun.l.google.com:19302' },
@@ -20,13 +20,21 @@ const BASE_STUN_SERVERS = [
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-  'Access-Control-Allow-Headers': '*',
+  'Access-Control-Allow-Headers': 'Authorization, Content-Type, *',
 };
 
 const HOST_OFFLINE_ISO_ERROR =
   'ไม่พบเครื่องปลายทางในระบบ โปรแกรม TouchDesk Host บนเครื่องปลายทางอาจยังไม่เปิดทำงานหรือไม่ได้เชื่อมต่ออินเทอร์เน็ต กรุณาเปิดโปรแกรม TouchDesk Host บนเครื่องเป้าหมายหรือใช้ฟังก์ชันปลุกเครื่องผ่านเครือข่ายแล้วลองใหม่อีกครั้ง';
 
-const PING_PERSIST_THROTTLE_MS = 30_000;
+const PING_PERSIST_THROTTLE_MS = 20_000;
+const HOST_STALE_MS = 55_000;
+const TURN_TTL_SECONDS = 600;
+const TURN_RATE_LIMIT_MAX = 10;
+const TURN_RATE_LIMIT_WINDOW_MS = 60_000;
+const TURN_RATE_LIMIT_MAP_CAP = 256;
+const WOL_RATE_LIMIT_MAX = 3;
+const WOL_RATE_LIMIT_WINDOW_MS = 60_000;
+const WOL_RATE_LIMIT_MAP_CAP = 256;
 const LAN_PEER_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 const LAN_PEER_MAX_COUNT = 64;
 
@@ -41,13 +49,101 @@ function jsonResponse(payload, status = 200) {
   });
 }
 
-async function computePublicIpHash(request) {
-  const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
-  const data = new TextEncoder().encode(ip);
+async function sha256Hex(input) {
+  const data = new TextEncoder().encode(String(input ?? ''));
   const digest = await crypto.subtle.digest('SHA-256', data);
-  const hex = Array.from(new Uint8Array(digest))
+  return Array.from(new Uint8Array(digest))
     .map((b) => b.toString(16).padStart(2, '0'))
     .join('');
+}
+
+function timingSafeEqualStr(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) {
+    return false;
+  }
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+function extractBearerToken(request) {
+  const auth = request.headers.get('Authorization') || '';
+  const match = auth.match(/^Bearer\s+(.+)$/i);
+  return match ? match[1].trim() : '';
+}
+
+async function isAuthorizedHostBearer(request, hostMeta) {
+  const storedHash = hostMeta?.hostTokenHash;
+  if (typeof storedHash !== 'string' || storedHash.length !== 64) {
+    return false;
+  }
+  const bearer = extractBearerToken(request);
+  if (bearer.length < 32) {
+    return false;
+  }
+  const candidateHash = await sha256Hex(bearer);
+  return timingSafeEqualStr(candidateHash, storedHash);
+}
+
+function normalizeIpForLanHash(rawIp) {
+  const cleaned = String(rawIp || 'unknown').trim().toLowerCase().split('%')[0];
+  if (!cleaned.includes(':')) {
+    return cleaned || 'unknown';
+  }
+
+  // Handle IPv4-mapped IPv6 addresses (e.g. ::ffff:203.0.113.42)
+  const v4Mapped = cleaned.match(/^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/);
+  if (v4Mapped) {
+    return v4Mapped[1];
+  }
+
+  // Convert any trailing IPv4 dotted-quad into two 16-bit hex groups
+  let addr = cleaned;
+  const lastColon = addr.lastIndexOf(':');
+  const tail = lastColon >= 0 ? addr.slice(lastColon + 1) : '';
+  if (tail.includes('.')) {
+    const octets = tail.split('.').map(Number);
+    if (octets.length === 4 && octets.every((n) => Number.isInteger(n) && n >= 0 && n <= 255)) {
+      const hi = ((octets[0] << 8) | octets[1]).toString(16).padStart(4, '0');
+      const lo = ((octets[2] << 8) | octets[3]).toString(16).padStart(4, '0');
+      addr = `${addr.slice(0, lastColon + 1)}${hi}:${lo}`;
+    } else {
+      return cleaned;
+    }
+  }
+
+  const doubleColonParts = addr.split('::');
+  if (doubleColonParts.length > 2) {
+    return cleaned;
+  }
+
+  let groups;
+  if (doubleColonParts.length === 2) {
+    const left = doubleColonParts[0] ? doubleColonParts[0].split(':') : [];
+    const right = doubleColonParts[1] ? doubleColonParts[1].split(':') : [];
+    const missing = 8 - (left.length + right.length);
+    if (missing < 0) {
+      return cleaned;
+    }
+    groups = [...left, ...new Array(missing).fill('0'), ...right];
+  } else {
+    groups = addr.split(':');
+  }
+
+  if (groups.length !== 8 || !groups.every((g) => /^[0-9a-f]{1,4}$/.test(g))) {
+    return cleaned;
+  }
+
+  const padded = groups.map((g) => g.padStart(4, '0'));
+  return `${padded[0]}:${padded[1]}:${padded[2]}:${padded[3]}::/64`;
+}
+
+async function computePublicIpHash(request) {
+  const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
+  const normalized = normalizeIpForLanHash(ip);
+  const hex = await sha256Hex(normalized);
   return hex.slice(0, 16);
 }
 
@@ -76,13 +172,54 @@ function sanitizeMacAddresses(raw) {
 function sanitizeBroadcastIp(raw) {
   if (typeof raw !== 'string') return '255.255.255.255';
   const trimmed = raw.trim();
-  if (/^(\d{1,3}\.){3}\d{1,3}$/.test(trimmed)) {
-    const parts = trimmed.split('.').map(Number);
-    if (parts.every((n) => n >= 0 && n <= 255)) {
-      return trimmed;
+  if (trimmed === '255.255.255.255') {
+    return '255.255.255.255';
+  }
+  if (!/^(\d{1,3}\.){3}\d{1,3}$/.test(trimmed)) {
+    return '255.255.255.255';
+  }
+  const parts = trimmed.split('.').map(Number);
+  if (parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return '255.255.255.255';
+  }
+  if (parts.join('.') !== trimmed) {
+    return '255.255.255.255';
+  }
+  const [a, b, , d] = parts;
+  if (d !== 255) {
+    return '255.255.255.255';
+  }
+  const isRfc1918 =
+    a === 10 ||
+    (a === 192 && b === 168) ||
+    (a === 172 && b >= 16 && b <= 31);
+  return isRfc1918 ? trimmed : '255.255.255.255';
+}
+
+function hasTurnEnv(env) {
+  if (typeof env?.CF_TURN_TOKEN === 'string' && env.CF_TURN_TOKEN.includes(':')) {
+    const splitIndex = env.CF_TURN_TOKEN.indexOf(':');
+    const cfKeyId = env.CF_TURN_TOKEN.slice(0, splitIndex).trim();
+    const cfApiToken = env.CF_TURN_TOKEN.slice(splitIndex + 1).trim();
+    if (cfKeyId && cfApiToken) return true;
+  }
+  if (env?.CF_TURN_KEY_ID && env?.CF_TURN_API_TOKEN) {
+    if (String(env.CF_TURN_KEY_ID).trim() && String(env.CF_TURN_API_TOKEN).trim()) {
+      return true;
     }
   }
-  return '255.255.255.255';
+  if (typeof env?.CUSTOM_TURN_URL === 'string' && env.CUSTOM_TURN_URL.trim()) {
+    return true;
+  }
+  return false;
+}
+
+function getStunOnlyIceConfig(env) {
+  return {
+    iceServers: BASE_STUN_SERVERS.map((s) => ({ ...s })),
+    turnConfigured: hasTurnEnv(env),
+    provider: 'stun-only',
+  };
 }
 
 /**
@@ -114,7 +251,7 @@ async function buildIceServers(env) {
           Authorization: `Bearer ${cfApiToken}`,
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ ttl: 86400 }),
+        body: JSON.stringify({ ttl: TURN_TTL_SECONDS }),
       };
       if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
         fetchOptions.signal = AbortSignal.timeout(4000);
@@ -181,6 +318,110 @@ export class RoomHub {
     this.ctx = ctx;
     this.env = env;
     this.lastPingPersistAt = 0;
+    this.turnMintLog = new Map();
+    this.wolIpLog = new Map();
+    this.wolRoomLog = [];
+  }
+
+  consumeRateLimit(map, key, maxCount, windowMs, maxEntries) {
+    const now = Date.now();
+    const safeKey = key || 'unknown';
+    let timestamps = map.get(safeKey);
+    timestamps = timestamps ? timestamps.filter((ts) => now - ts < windowMs) : [];
+
+    if (timestamps.length >= maxCount) {
+      map.set(safeKey, timestamps);
+      return false;
+    }
+
+    timestamps.push(now);
+    map.delete(safeKey);
+    map.set(safeKey, timestamps);
+
+    if (map.size > maxEntries) {
+      for (const [k, list] of map.entries()) {
+        const fresh = list.filter((ts) => now - ts < windowMs);
+        if (fresh.length === 0) {
+          map.delete(k);
+        } else {
+          map.set(k, fresh);
+        }
+        if (map.size <= maxEntries) break;
+      }
+      while (map.size > maxEntries) {
+        const oldestKey = map.keys().next().value;
+        map.delete(oldestKey);
+      }
+    }
+
+    return true;
+  }
+
+  consumeTurnQuota(ipHash) {
+    return this.consumeRateLimit(
+      this.turnMintLog,
+      ipHash,
+      TURN_RATE_LIMIT_MAX,
+      TURN_RATE_LIMIT_WINDOW_MS,
+      TURN_RATE_LIMIT_MAP_CAP
+    );
+  }
+
+  consumeWolQuota(ipHash) {
+    const now = Date.now();
+    const safeIp = ipHash || 'unknown';
+
+    this.wolRoomLog = this.wolRoomLog.filter((ts) => now - ts < WOL_RATE_LIMIT_WINDOW_MS);
+    if (this.wolRoomLog.length >= WOL_RATE_LIMIT_MAX) {
+      return false;
+    }
+
+    let ipList = this.wolIpLog.get(safeIp);
+    ipList = ipList ? ipList.filter((ts) => now - ts < WOL_RATE_LIMIT_WINDOW_MS) : [];
+    if (ipList.length >= WOL_RATE_LIMIT_MAX) {
+      this.wolIpLog.set(safeIp, ipList);
+      return false;
+    }
+
+    this.wolRoomLog.push(now);
+    ipList.push(now);
+    this.wolIpLog.delete(safeIp);
+    this.wolIpLog.set(safeIp, ipList);
+
+    if (this.wolIpLog.size > WOL_RATE_LIMIT_MAP_CAP) {
+      for (const [k, list] of this.wolIpLog.entries()) {
+        const fresh = list.filter((ts) => now - ts < WOL_RATE_LIMIT_WINDOW_MS);
+        if (fresh.length === 0) {
+          this.wolIpLog.delete(k);
+        } else {
+          this.wolIpLog.set(k, fresh);
+        }
+        if (this.wolIpLog.size <= WOL_RATE_LIMIT_MAP_CAP) break;
+      }
+      while (this.wolIpLog.size > WOL_RATE_LIMIT_MAP_CAP) {
+        const oldestKey = this.wolIpLog.keys().next().value;
+        this.wolIpLog.delete(oldestKey);
+      }
+    }
+
+    return true;
+  }
+
+  getLiveHostSockets(hostMeta) {
+    const hosts = this.ctx.getWebSockets('host');
+    if (hosts.length === 0) return [];
+    const lastSeenAt = hostMeta?.lastSeenAt;
+    if (typeof lastSeenAt === 'number' && lastSeenAt > 0 && Date.now() - lastSeenAt >= HOST_STALE_MS) {
+      for (const h of hosts) {
+        try {
+          h.close(1001, 'Stale host heartbeat');
+        } catch {
+          // ignore
+        }
+      }
+      return [];
+    }
+    return hosts;
   }
 
   async registerInLanGroup(publicIpHash, roomId) {
@@ -331,7 +572,8 @@ export class RoomHub {
       } catch {
         return jsonResponse({ ok: false, delivered: false }, 400);
       }
-      const hosts = this.ctx.getWebSockets('host');
+      const hostMeta = (await this.ctx.storage.get('host_meta')) || null;
+      const hosts = this.getLiveHostSockets(hostMeta);
       if (hosts.length === 0) {
         return jsonResponse({ ok: false, delivered: false });
       }
@@ -353,6 +595,22 @@ export class RoomHub {
       return jsonResponse({ ok: sent > 0, delivered: sent > 0 });
     }
 
+    // --- Authenticated Internal ICE Endpoint (/internal/auth-ice) ---
+    if (pathname === '/internal/auth-ice' && request.method === 'GET') {
+      const hostMeta = (await this.ctx.storage.get('host_meta')) || null;
+      if (!(await isAuthorizedHostBearer(request, hostMeta))) {
+        return jsonResponse({ ok: false, error: 'authentication_required' }, 403);
+      }
+      const { iceServers, turnConfigured, provider } = await buildIceServers(this.env);
+      return jsonResponse({
+        ok: true,
+        version: WORKER_VERSION,
+        turnConfigured,
+        provider,
+        iceServers,
+      });
+    }
+
     // Extract roomId & publicIpHash for room-scoped requests
     const wsMatch = pathname.match(/^\/ws\/room\/([a-zA-Z0-9_-]{3,32})$/);
     const roomId =
@@ -362,11 +620,14 @@ export class RoomHub {
     const publicIpHash =
       request.headers.get('X-TouchDesk-Ip-Hash') || (await computePublicIpHash(request));
 
-    // --- Device Presence Endpoint (/presence) ---
+    // --- Authenticated Device Presence Endpoint (/presence) ---
     if (pathname === '/presence') {
-      const hosts = this.ctx.getWebSockets('host');
-      const clients = this.ctx.getWebSockets('client');
       const hostMeta = (await this.ctx.storage.get('host_meta')) || null;
+      if (!(await isAuthorizedHostBearer(request, hostMeta))) {
+        return jsonResponse({ ok: false, error: 'authentication_required' }, 403);
+      }
+      const hosts = this.getLiveHostSockets(hostMeta);
+      const clients = this.ctx.getWebSockets('client');
       const macCount = Array.isArray(hostMeta?.macAddresses) ? hostMeta.macAddresses.length : 0;
 
       return jsonResponse({
@@ -383,6 +644,9 @@ export class RoomHub {
 
     // --- Wake-on-LAN Relay Endpoint (/wol) ---
     if (pathname === '/wol' && request.method === 'POST') {
+      if (!this.consumeWolQuota(publicIpHash)) {
+        return jsonResponse({ ok: false, reason: 'rate_limited' }, 429);
+      }
       let body = {};
       try {
         const text = await request.text();
@@ -396,12 +660,15 @@ export class RoomHub {
       return jsonResponse(result);
     }
 
-    // --- Non-WebSocket fallback status check ---
+    // --- Non-WebSocket fallback status check (requires host Bearer auth) ---
     const upgradeHeader = request.headers.get('Upgrade');
     if (!upgradeHeader || upgradeHeader.toLowerCase() !== 'websocket') {
-      const hosts = this.ctx.getWebSockets('host');
-      const clients = this.ctx.getWebSockets('client');
       const hostMeta = (await this.ctx.storage.get('host_meta')) || null;
+      if (!(await isAuthorizedHostBearer(request, hostMeta))) {
+        return jsonResponse({ ok: false, error: 'authentication_required' }, 403);
+      }
+      const hosts = this.getLiveHostSockets(hostMeta);
+      const clients = this.ctx.getWebSockets('client');
       const macCount = Array.isArray(hostMeta?.macAddresses) ? hostMeta.macAddresses.length : 0;
 
       return jsonResponse({
@@ -419,13 +686,35 @@ export class RoomHub {
 
     // --- WebSocket Signaling Upgrade ---
     const role = url.searchParams.get('role') === 'host' ? 'host' : 'client';
-    const { iceServers, turnConfigured } = await buildIceServers(this.env);
-
-    const pair = new WebSocketPair();
-    const [clientSide, serverSide] = Object.values(pair);
 
     if (role === 'host') {
-      // Close stale host sockets for this room
+      const providedToken = (url.searchParams.get('hostToken') || '').trim();
+      const existingMeta = (await this.ctx.storage.get('host_meta')) || {};
+      let resolvedTokenHash = existingMeta.hostTokenHash || '';
+
+      if (existingMeta.hostTokenHash) {
+        if (providedToken.length < 32) {
+          return jsonResponse({ ok: false, error: 'host_token_invalid' }, 403);
+        }
+        const providedHash = await sha256Hex(providedToken);
+        if (!timingSafeEqualStr(providedHash, existingMeta.hostTokenHash)) {
+          return jsonResponse({ ok: false, error: 'host_token_invalid' }, 403);
+        }
+      } else {
+        const liveHosts = this.getLiveHostSockets(existingMeta);
+        if (providedToken.length < 32 && liveHosts.length > 0) {
+          return jsonResponse({ ok: false, error: 'host_token_invalid' }, 403);
+        }
+        if (providedToken.length >= 32) {
+          resolvedTokenHash = await sha256Hex(providedToken);
+        }
+      }
+
+      const { iceServers, turnConfigured } = await buildIceServers(this.env);
+      const pair = new WebSocketPair();
+      const [clientSide, serverSide] = Object.values(pair);
+
+      // Close stale/previous host sockets ONLY after hostToken authentication succeeds
       for (const oldHost of this.ctx.getWebSockets('host')) {
         try {
           oldHost.close(1000, 'Replaced by new host session');
@@ -443,12 +732,12 @@ export class RoomHub {
       });
 
       const now = Date.now();
-      const existingMeta = (await this.ctx.storage.get('host_meta')) || {};
       const updatedMeta = {
         ...existingMeta,
         roomId,
         publicIpHash,
         lastSeenAt: now,
+        ...(resolvedTokenHash ? { hostTokenHash: resolvedTokenHash } : {}),
       };
       await this.ctx.storage.put('host_meta', updatedMeta);
       this.lastPingPersistAt = now;
@@ -464,30 +753,58 @@ export class RoomHub {
           turnConfigured,
         })
       );
-    } else {
-      const clientId = crypto.randomUUID().slice(0, 8);
-      this.ctx.acceptWebSocket(serverSide, ['client', clientId]);
-      serverSide.serializeAttachment({
-        role: 'client',
+
+      return new Response(null, { status: 101, webSocket: clientSide });
+    }
+
+    // --- Client WebSocket Upgrade ---
+    const clientId = crypto.randomUUID().slice(0, 8);
+    const hostMeta = (await this.ctx.storage.get('host_meta')) || null;
+    const liveHosts = this.getLiveHostSockets(hostMeta);
+    const hostOnline = liveHosts.length > 0;
+
+    // Only mint TURN credentials when a live host is online AND caller is within TURN rate limit
+    const { iceServers, turnConfigured } =
+      hostOnline && this.consumeTurnQuota(publicIpHash)
+        ? await buildIceServers(this.env)
+        : getStunOnlyIceConfig(this.env);
+
+    const pair = new WebSocketPair();
+    const [clientSide, serverSide] = Object.values(pair);
+
+    this.ctx.acceptWebSocket(serverSide, ['client', clientId]);
+    serverSide.serializeAttachment({
+      role: 'client',
+      clientId,
+      roomId,
+      publicIpHash,
+    });
+
+    serverSide.send(
+      JSON.stringify({
+        type: 'room_status',
+        hostOnline,
         clientId,
-        roomId,
-        publicIpHash,
+        iceServers,
+        turnConfigured,
+        hostLastSeen: hostMeta?.lastSeenAt ?? null,
+        wolSupported: Boolean(hostMeta?.macAddresses?.length),
+      })
+    );
+
+    if (hostOnline) {
+      const joinedMessage = JSON.stringify({
+        type: 'client_joined',
+        fromClientId: clientId,
+        clientIpHash: publicIpHash,
       });
-
-      const hostMeta = (await this.ctx.storage.get('host_meta')) || null;
-      const hostOnline = this.ctx.getWebSockets('host').length > 0;
-
-      serverSide.send(
-        JSON.stringify({
-          type: 'room_status',
-          hostOnline,
-          clientId,
-          iceServers,
-          turnConfigured,
-          hostLastSeen: hostMeta?.lastSeenAt ?? null,
-          wolSupported: Boolean(hostMeta?.macAddresses?.length),
-        })
-      );
+      for (const h of liveHosts) {
+        try {
+          h.send(joinedMessage);
+        } catch {
+          // ignore
+        }
+      }
     }
 
     return new Response(null, { status: 101, webSocket: clientSide });
@@ -514,16 +831,20 @@ export class RoomHub {
       if (meta.role === 'host') {
         const now = Date.now();
         if (now - this.lastPingPersistAt >= PING_PERSIST_THROTTLE_MS) {
-          this.lastPingPersistAt = now;
           try {
             const existingMeta = (await this.ctx.storage.get('host_meta')) || {};
-            if (now - (existingMeta.lastSeenAt || 0) >= PING_PERSIST_THROTTLE_MS) {
+            const storedLastSeen =
+              typeof existingMeta.lastSeenAt === 'number' ? existingMeta.lastSeenAt : 0;
+            if (now - storedLastSeen >= PING_PERSIST_THROTTLE_MS) {
               await this.ctx.storage.put('host_meta', {
                 ...existingMeta,
                 roomId: meta.roomId || existingMeta.roomId || '',
                 publicIpHash: meta.publicIpHash || existingMeta.publicIpHash || '',
                 lastSeenAt: now,
               });
+              this.lastPingPersistAt = now;
+            } else {
+              this.lastPingPersistAt = storedLastSeen;
             }
           } catch {
             // Do not interrupt pong on transient storage error
@@ -537,6 +858,18 @@ export class RoomHub {
     if (meta.role === 'client') {
       // Wake-on-LAN request over signaling WebSocket
       if (data.type === 'wol_request') {
+        if (!this.consumeWolQuota(meta.publicIpHash)) {
+          ws.send(
+            JSON.stringify({
+              type: 'wol_result',
+              ok: false,
+              macCount: 0,
+              relayedPeers: 0,
+              reason: 'rate_limited',
+            })
+          );
+          return;
+        }
         const result = await this.relayWakeOnLan(
           meta.roomId,
           {
@@ -557,7 +890,8 @@ export class RoomHub {
         return;
       }
 
-      const hosts = this.ctx.getWebSockets('host');
+      const hostMeta = (await this.ctx.storage.get('host_meta')) || null;
+      const hosts = this.getLiveHostSockets(hostMeta);
       if (hosts.length === 0) {
         ws.send(
           JSON.stringify({
@@ -568,14 +902,24 @@ export class RoomHub {
         return;
       }
 
-      let forwardData = { ...data, fromClientId: meta.clientId };
-      // Inject fresh TURN/STUN credentials into every auth_offer so long-running
-      // unattended hosts never suffer from 24-hour TURN token expiration.
+      // Always inject untamperable server-side client identity & IP hash
+      let forwardData = {
+        ...data,
+        fromClientId: meta.clientId,
+        clientIpHash: meta.publicIpHash,
+      };
+      // Inject fresh TURN/STUN credentials into every auth_offer (subject to TURN rate limit)
       if (data.type === 'auth_offer') {
         try {
-          const { iceServers, turnConfigured } = await buildIceServers(this.env);
-          if (Array.isArray(iceServers) && iceServers.length > 0) {
-            forwardData = { ...forwardData, iceServers, turnConfigured };
+          const iceConfig = this.consumeTurnQuota(meta.publicIpHash)
+            ? await buildIceServers(this.env)
+            : getStunOnlyIceConfig(this.env);
+          if (Array.isArray(iceConfig.iceServers) && iceConfig.iceServers.length > 0) {
+            forwardData = {
+              ...forwardData,
+              iceServers: iceConfig.iceServers,
+              turnConfigured: iceConfig.turnConfigured,
+            };
           }
         } catch {
           // Keep existing offer payload if TURN credential generation fails transiently
@@ -667,6 +1011,10 @@ export class RoomHub {
       }
     }
   }
+
+  async webSocketError(ws, _error) {
+    await this.webSocketClose(ws);
+  }
 }
 
 export default {
@@ -680,30 +1028,46 @@ export default {
       });
     }
 
-    // Route: GET /api/ice -> Dynamic STUN + TURN credentials
+    // Route: GET /api/ice?roomId=<id> -> Authenticated STUN + TURN credentials
     if (url.pathname === '/api/ice' && request.method === 'GET') {
-      const { iceServers, turnConfigured, provider } = await buildIceServers(env);
-      return jsonResponse({
-        ok: true,
-        version: WORKER_VERSION,
-        turnConfigured,
-        provider,
-        iceServers,
+      const roomId = (url.searchParams.get('roomId') || '').trim();
+      const bearer = extractBearerToken(request);
+      if (
+        !roomId ||
+        !/^[a-zA-Z0-9_-]{3,32}$/.test(roomId) ||
+        roomId.startsWith('lan_') ||
+        !bearer
+      ) {
+        return jsonResponse({ ok: false, error: 'authentication_required' }, 403);
+      }
+      const stub = env.ROOMS.get(env.ROOMS.idFromName(roomId));
+      const ipHash = await computePublicIpHash(request);
+      return stub.fetch(`https://internal/internal/auth-ice?roomId=${encodeURIComponent(roomId)}`, {
+        method: 'GET',
+        headers: {
+          Authorization: request.headers.get('Authorization') || '',
+          'X-TouchDesk-Room-Id': roomId,
+          'X-TouchDesk-Ip-Hash': ipHash,
+        },
       });
     }
 
-    // Route: GET /api/presence/:roomId -> Live host presence & WoL metadata
+    // Route: GET /api/presence/:roomId -> Authenticated live host presence & WoL metadata
     const presenceMatch = url.pathname.match(/^\/api\/presence\/([a-zA-Z0-9_-]{3,32})$/);
     if (presenceMatch && request.method === 'GET') {
       const roomId = presenceMatch[1];
       if (roomId.startsWith('lan_')) {
         return jsonResponse({ ok: false, error: 'invalid_room_id' }, 400);
       }
+      if (!extractBearerToken(request)) {
+        return jsonResponse({ ok: false, error: 'authentication_required' }, 403);
+      }
       const stub = env.ROOMS.get(env.ROOMS.idFromName(roomId));
       const ipHash = await computePublicIpHash(request);
       return stub.fetch(`https://internal/presence?roomId=${encodeURIComponent(roomId)}`, {
         method: 'GET',
         headers: {
+          Authorization: request.headers.get('Authorization') || '',
           'X-TouchDesk-Room-Id': roomId,
           'X-TouchDesk-Ip-Hash': ipHash,
         },

@@ -245,14 +245,17 @@ export function savePreferences(prefs: Partial<UserPreferences>): UserPreference
 export function saveActiveSession(params: ConnectionParams): void {
   if (params.demoMode) return;
   try {
-    window.sessionStorage.setItem(
-      ACTIVE_SESSION_KEY,
-      JSON.stringify({
-        ...params,
-        demoMode: false,
-        server: { ...DEFAULT_SERVER_CONFIG, ...params.server },
-      })
-    );
+    const persisted: Partial<ConnectionParams> = {
+      remoteId: params.remoteId,
+      alias: params.alias,
+      rememberPassword: Boolean(params.rememberPassword),
+      demoMode: false,
+      server: { ...DEFAULT_SERVER_CONFIG, ...params.server },
+    };
+    if (params.rememberPassword && params.password) {
+      persisted.password = params.password;
+    }
+    window.sessionStorage.setItem(ACTIVE_SESSION_KEY, JSON.stringify(persisted));
   } catch {
     // Ignore sessionStorage restrictions in private browsing
   }

@@ -12,6 +12,12 @@ import time
 
 from PIL import Image, ImageGrab
 
+try:
+    from win_service import switch_to_input_desktop
+except Exception:
+    def switch_to_input_desktop():
+        return False, "Default"
+
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
@@ -69,6 +75,10 @@ def _open_clipboard_with_retry(retries: int = 3, delay_s: float = 0.025) -> bool
 
 def get_clipboard_text(max_chars: int = 16384) -> str:
     """Read CF_UNICODETEXT from Windows clipboard safely, truncated to max_chars."""
+    try:
+        switch_to_input_desktop()
+    except Exception:
+        pass
     if not user32.IsClipboardFormatAvailable(CF_UNICODETEXT):
         return ""
     if not _open_clipboard_with_retry():
@@ -95,6 +105,10 @@ def get_clipboard_text(max_chars: int = 16384) -> str:
 
 def set_clipboard_text(text: str) -> bool:
     """Write UTF-16-LE null-terminated text to Windows clipboard via CF_UNICODETEXT."""
+    try:
+        switch_to_input_desktop()
+    except Exception:
+        pass
     raw = (str(text) + "\0").encode("utf-16-le")
     h_mem = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(raw))
     if not h_mem:
@@ -131,6 +145,7 @@ def set_clipboard_text(text: str) -> bool:
 def get_clipboard_image_png_b64(max_bytes: int = 2_500_000) -> str:
     """Read image from Windows clipboard via PIL.ImageGrab and return base64-encoded PNG (or '')."""
     try:
+        switch_to_input_desktop()
         grabbed = ImageGrab.grabclipboard()
         if not isinstance(grabbed, Image.Image):
             return ""
@@ -159,6 +174,10 @@ def get_clipboard_image_png_b64(max_bytes: int = 2_500_000) -> str:
 
 def set_clipboard_image_png_b64(b64_data: str) -> bool:
     """Decode base64 PNG/image data and write CF_DIB bitmap to Windows clipboard (Win64-safe)."""
+    try:
+        switch_to_input_desktop()
+    except Exception:
+        pass
     raw_str = str(b64_data or "").strip()
     if not raw_str:
         return False

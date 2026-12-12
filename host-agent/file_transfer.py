@@ -1,15 +1,16 @@
 """
-Bidirectional File Transfer Manager over WebRTC 'file' DataChannel for TouchDesk Host v1.2.1.
+Bidirectional File Transfer Manager over WebRTC 'file' DataChannel for TouchDesk Host v1.2.3.
 Supports:
-- Safe directory browsing (Downloads / Desktop / Documents / User Home + Windows drive roots)
-- Chunked binary upload (Client -> Host) with 8-byte ASCII transferId header & atomic .tdpart rename
-- Flow-controlled chunked binary download (Host -> Client) with SCTP backpressure throttling
+- Strict path-containment sandbox (User Home subdirs + non-OS drives; denies Windows/ProgramData/AppData)
+- Chunked binary upload (Client -> Host) with offloaded ordered disk I/O & atomic .tdpart rename
+- Flow-controlled chunked binary download (Host -> Client) with offloaded disk reads & SCTP backpressure
 - Cancellation and clean resource disposal on peer disconnect
 """
 
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -51,6 +52,97 @@ def _resolve_user_home() -> Path:
     return home
 
 
+def _system_drive_prefix() -> str:
+    sd = str(os.environ.get("SystemDrive") or "C:").strip().rstrip("\\/")
+    if len(sd) == 1 and sd.isalpha():
+        sd = f"{sd}:"
+    if not sd:
+        sd = "C:"
+    return sd.upper()
+
+
+def _is_same_or_subpath(child_norm: str, root_norm: str) -> bool:
+    try:
+        return os.path.commonpath([child_norm, root_norm]) == root_norm
+    except ValueError:
+        return False
+
+
+def _is_path_allowed(target: Path) -> bool:
+    """
+    Strict path-containment guard enforced for ALL list/upload/download operations.
+    - Resolves symlinks/reparse points and '..' segments before checking.
+    - Explicitly denies OS/system/ProgramData/AppData/Recycle/Recovery/Boot paths & UNC paths.
+    - Explicitly allows ONLY active user home (excluding AppData) and non-OS local data drives.
+    """
+    try:
+        resolved = Path(target).resolve()
+    except Exception:
+        return False
+
+    norm = os.path.normcase(os.path.abspath(str(resolved)))
+    # Reject UNC / network share paths
+    if norm.startswith("\\\\"):
+        return False
+
+    # Must be a standard local drive path like C:\...
+    drive = os.path.splitdrive(norm)[0].upper()
+    if len(drive) != 2 or not drive[0].isalpha() or drive[1] != ":":
+        return False
+
+    sys_drive = _system_drive_prefix()
+    program_data = os.environ.get("PROGRAMDATA", f"{sys_drive}\\ProgramData")
+    denied_roots = [
+        f"{sys_drive}\\Windows",
+        f"{sys_drive}\\Program Files",
+        f"{sys_drive}\\Program Files (x86)",
+        program_data,
+        f"{program_data}\\RustDeskWebTouch",
+        f"{sys_drive}\\ProgramData",
+        f"{sys_drive}\\$Recycle.Bin",
+        f"{sys_drive}\\System Volume Information",
+        f"{sys_drive}\\Recovery",
+        f"{sys_drive}\\Boot",
+        f"{drive}\\$Recycle.Bin",
+        f"{drive}\\System Volume Information",
+        "C:\\Windows",
+        "C:\\Program Files",
+        "C:\\Program Files (x86)",
+        "C:\\ProgramData",
+        "C:\\ProgramData\\RustDeskWebTouch",
+        "C:\\$Recycle.Bin",
+        "C:\\System Volume Information",
+        "C:\\Recovery",
+        "C:\\Boot",
+    ]
+    for d_root in denied_roots:
+        d_norm = os.path.normcase(os.path.abspath(d_root))
+        if _is_same_or_subpath(norm, d_norm):
+            return False
+
+    home = _resolve_user_home()
+    try:
+        home_resolved = home.resolve()
+    except Exception:
+        home_resolved = home
+    home_norm = os.path.normcase(os.path.abspath(str(home_resolved)))
+
+    # Deny sensitive AppData subtree inside user profile
+    appdata_norm = os.path.normcase(os.path.abspath(str(home_resolved / "AppData")))
+    if _is_same_or_subpath(norm, appdata_norm):
+        return False
+
+    # Allow active user home & its standard subfolders (Downloads, Desktop, Documents, Pictures, Videos, etc.)
+    if _is_same_or_subpath(norm, home_norm):
+        return True
+
+    # Allow non-OS local data drives (e.g., D:\, E:\) excluding Recycle/System Volume Info (already denied above)
+    if drive != sys_drive:
+        return True
+
+    return False
+
+
 def _build_safe_roots() -> list[dict[str, str]]:
     home = _resolve_user_home()
     roots: list[dict[str, str]] = []
@@ -60,11 +152,13 @@ def _build_safe_roots() -> list[dict[str, str]]:
         ("Downloads", home / "Downloads"),
         ("Desktop", home / "Desktop"),
         ("Documents", home / "Documents"),
+        ("Pictures", home / "Pictures"),
+        ("Videos", home / "Videos"),
         ("User Home", home),
     ]
     for label, p in named_candidates:
         try:
-            if p.exists() and p.is_dir():
+            if p.exists() and p.is_dir() and _is_path_allowed(p):
                 norm = str(p.resolve())
                 if norm.lower() not in seen:
                     seen.add(norm.lower())
@@ -72,9 +166,12 @@ def _build_safe_roots() -> list[dict[str, str]]:
         except Exception:
             continue
 
+    sys_drive_letter = _system_drive_prefix()[0]
     for letter in string.ascii_uppercase:
+        if letter == sys_drive_letter:
+            continue
         drive = f"{letter}:\\"
-        if os.path.exists(drive):
+        if os.path.exists(drive) and _is_path_allowed(Path(drive)):
             if drive.lower() not in seen:
                 seen.add(drive.lower())
                 roots.append({"label": f"{letter}:", "path": drive})
@@ -89,7 +186,7 @@ def _default_browse_dir() -> Path:
         return downloads
     if home.is_dir():
         return home
-    return Path("C:\\")
+    return home
 
 
 def _default_upload_dir() -> Path:
@@ -129,6 +226,8 @@ class FileTransferSession:
         self._closed = False
         self._uploads: Dict[str, dict[str, Any]] = {}
         self._downloads: Dict[str, asyncio.Task] = {}
+        # Single-worker executor preserves strict FIFO write ordering for upload chunks off the event loop
+        self._io_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="td_file_io")
 
         @channel.on("message")
         def _on_message(msg: Any) -> None:
@@ -160,7 +259,12 @@ class FileTransferSession:
         if self._closed:
             return
         if isinstance(msg, (bytes, bytearray, memoryview)):
-            self._handle_binary_chunk(bytes(msg))
+            raw_bytes = bytes(msg)
+            try:
+                loop = asyncio.get_running_loop()
+                loop.run_in_executor(self._io_executor, self._handle_binary_chunk, raw_bytes)
+            except RuntimeError:
+                self._handle_binary_chunk(raw_bytes)
             return
         if not isinstance(msg, str):
             return
@@ -180,9 +284,17 @@ class FileTransferSession:
             except RuntimeError:
                 self._handle_list(req_path)
         elif mtype == "file_upload_start":
-            self._handle_upload_start(data)
+            try:
+                loop = asyncio.get_running_loop()
+                loop.run_in_executor(self._io_executor, self._handle_upload_start, data)
+            except RuntimeError:
+                self._handle_upload_start(data)
         elif mtype == "file_upload_end":
-            self._handle_upload_end(data)
+            try:
+                loop = asyncio.get_running_loop()
+                loop.run_in_executor(self._io_executor, self._handle_upload_end, data)
+            except RuntimeError:
+                self._handle_upload_end(data)
         elif mtype == "file_download_request":
             self._handle_download_request(data)
         elif mtype == "file_cancel":
@@ -195,12 +307,21 @@ class FileTransferSession:
         roots = _build_safe_roots()
         try:
             target = Path(req_path.strip()) if req_path.strip() else _default_browse_dir()
+            if not _is_path_allowed(target):
+                self._send_error(MESSAGES["errors"]["file_access_denied"])
+                return
             if not target.exists():
                 self._send_error(MESSAGES["errors"]["file_not_found"])
                 return
             if not target.is_dir():
                 target = target.parent
+                if not _is_path_allowed(target):
+                    self._send_error(MESSAGES["errors"]["file_access_denied"])
+                    return
             target = target.resolve()
+            if not _is_path_allowed(target):
+                self._send_error(MESSAGES["errors"]["file_access_denied"])
+                return
 
             dirs: list[dict[str, Any]] = []
             files: list[dict[str, Any]] = []
@@ -209,6 +330,9 @@ class FileTransferSession:
                     try:
                         st = entry.stat(follow_symlinks=False)
                         is_dir = entry.is_dir(follow_symlinks=False)
+                        # Hide denied directories (e.g. AppData) inside allowed roots
+                        if is_dir and not _is_path_allowed(Path(entry.path)):
+                            continue
                         item = {
                             "name": entry.name,
                             "path": entry.path,
@@ -229,7 +353,7 @@ class FileTransferSession:
             entries = (dirs + files)[:MAX_LIST_ENTRIES]
 
             parent = target.parent
-            parent_str = "" if parent == target else str(parent)
+            parent_str = "" if (parent == target or not _is_path_allowed(parent)) else str(parent)
 
             list_payload = {
                 "path": str(target),
@@ -238,7 +362,6 @@ class FileTransferSession:
                 "entries": entries,
             }
             self._send_json({"type": "file_list", **list_payload})
-            self._send_json({"type": "file_list_result", **list_payload})
         except PermissionError:
             self._send_error(MESSAGES["errors"]["file_access_denied"])
         except FileNotFoundError:
@@ -259,7 +382,14 @@ class FileTransferSession:
 
         try:
             dest_dir = Path(dir_raw) if dir_raw else _default_upload_dir()
+            if not _is_path_allowed(dest_dir) or not _is_path_allowed(dest_dir / safe_name):
+                self._send_error(MESSAGES["errors"]["file_access_denied"], full_tid)
+                return
             dest_dir.mkdir(parents=True, exist_ok=True)
+            dest_dir = dest_dir.resolve()
+            if not _is_path_allowed(dest_dir):
+                self._send_error(MESSAGES["errors"]["file_access_denied"], full_tid)
+                return
             part_path = dest_dir / f"{safe_name}.tdpart"
             if part_path.exists():
                 part_path = dest_dir / f"{safe_name}.{tid_key}.tdpart"
@@ -339,10 +469,17 @@ class FileTransferSession:
             return
 
         p = Path(req_path)
+        if not _is_path_allowed(p):
+            self._send_error(MESSAGES["errors"]["file_access_denied"], full_tid)
+            return
         if not p.exists():
             self._send_error(MESSAGES["errors"]["file_not_found"], full_tid)
             return
         if not p.is_file():
+            self._send_error(MESSAGES["errors"]["file_access_denied"], full_tid)
+            return
+        p = p.resolve()
+        if not _is_path_allowed(p):
             self._send_error(MESSAGES["errors"]["file_access_denied"], full_tid)
             return
 
@@ -357,7 +494,7 @@ class FileTransferSession:
     async def _run_download(self, full_tid: str, tid_key: str, path: Path) -> None:
         header_prefix = full_tid.ljust(8)[:8].encode("ascii", errors="replace")
         try:
-            size = int(path.stat().st_size)
+            size = int((await asyncio.to_thread(path.stat)).st_size)
             self._send_json(
                 {
                     "type": "file_download_start",
@@ -367,9 +504,10 @@ class FileTransferSession:
                 }
             )
 
-            with open(path, "rb") as fh:
+            fh = await asyncio.to_thread(open, path, "rb")
+            try:
                 while not self._closed and getattr(self.channel, "readyState", "") == "open":
-                    chunk = fh.read(DOWNLOAD_CHUNK_BYTES)
+                    chunk = await asyncio.to_thread(fh.read, DOWNLOAD_CHUNK_BYTES)
                     if not chunk:
                         break
                     while (
@@ -382,6 +520,8 @@ class FileTransferSession:
                         return
                     self.channel.send(header_prefix + chunk)
                     await asyncio.sleep(0)
+            finally:
+                await asyncio.to_thread(fh.close)
 
             if not self._closed and getattr(self.channel, "readyState", "") == "open":
                 self._send_json({"type": "file_download_end", "transferId": full_tid})
@@ -427,3 +567,7 @@ class FileTransferSession:
         self._downloads.clear()
         for tid_key in list(self._uploads.keys()):
             self._abort_upload(tid_key)
+        try:
+            self._io_executor.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass

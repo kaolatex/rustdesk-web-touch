@@ -1,6 +1,7 @@
 """
-Privacy Curtain (WDA_EXCLUDEFROMCAPTURE), Host Input Lock (BlockInput),
-and Remote System Power Actions for TouchDesk Host v1.2.1.
+Privacy Curtain (Pure Win32 CreateWindowExW + WDA_EXCLUDEFROMCAPTURE + Global Hotkey),
+Host Input Lock (BlockInput), and Remote System Power Actions for TouchDesk Host v1.2.3.
+Zero Tkinter usage — safe to invoke from both GUI and SYSTEM worker processes.
 """
 
 from __future__ import annotations
@@ -9,13 +10,14 @@ import ctypes
 from ctypes import wintypes
 import subprocess
 import threading
-import tkinter as tk
 from typing import Optional
 
 from messages import MESSAGES
 from win_service import switch_to_input_desktop
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
 
 SM_XVIRTUALSCREEN = 76
 SM_YVIRTUALSCREEN = 77
@@ -24,17 +26,145 @@ SM_CYVIRTUALSCREEN = 79
 
 WDA_NONE = 0x00000000
 WDA_EXCLUDEFROMCAPTURE = 0x00000011
-GA_ROOT = 2
+
+WS_POPUP = 0x80000000
+WS_EX_TOPMOST = 0x00000008
+WS_EX_TOOLWINDOW = 0x00000080
+
+SW_SHOW = 5
+BLACK_BRUSH = 4
+TRANSPARENT = 1
+
+WM_DESTROY = 0x0002
+WM_PAINT = 0x000F
+WM_CLOSE = 0x0010
+WM_HOTKEY = 0x0312
+
+MOD_ALT = 0x0001
+MOD_CONTROL = 0x0002
+HOTKEY_ID_EXIT = 1
+
+DT_CENTER = 0x00000001
+DT_VCENTER = 0x00000004
+DT_WORDBREAK = 0x00000010
+
+ERROR_CLASS_ALREADY_EXISTS = 1410
+CURTAIN_CLASS_NAME = "TouchDeskPrivacyCurtainClass"
+
+LRESULT = ctypes.c_ssize_t
+WPARAM = ctypes.c_size_t
+LPARAM = ctypes.c_ssize_t
+WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, WPARAM, LPARAM)
+
+
+class WNDCLASSEXW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.UINT),
+        ("style", wintypes.UINT),
+        ("lpfnWndProc", WNDPROC),
+        ("cbClsExtra", ctypes.c_int),
+        ("cbWndExtra", ctypes.c_int),
+        ("hInstance", wintypes.HINSTANCE),
+        ("hIcon", wintypes.HANDLE),
+        ("hCursor", wintypes.HANDLE),
+        ("hbrBackground", wintypes.HBRUSH),
+        ("lpszMenuName", wintypes.LPCWSTR),
+        ("lpszClassName", wintypes.LPCWSTR),
+        ("hIconSm", wintypes.HANDLE),
+    ]
+
+
+class PAINTSTRUCT(ctypes.Structure):
+    _fields_ = [
+        ("hdc", wintypes.HDC),
+        ("fErase", wintypes.BOOL),
+        ("rcPaint", wintypes.RECT),
+        ("fRestore", wintypes.BOOL),
+        ("fIncUpdate", wintypes.BOOL),
+        ("rgbReserved", wintypes.BYTE * 32),
+    ]
+
 
 # Explicit Win64-safe API signatures
+kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+
+gdi32.GetStockObject.argtypes = [ctypes.c_int]
+gdi32.GetStockObject.restype = wintypes.HGDIOBJ
+gdi32.SetBkMode.argtypes = [wintypes.HDC, ctypes.c_int]
+gdi32.SetBkMode.restype = ctypes.c_int
+gdi32.SetTextColor.argtypes = [wintypes.HDC, wintypes.COLORREF]
+gdi32.SetTextColor.restype = wintypes.COLORREF
+
 user32.GetSystemMetrics.argtypes = [ctypes.c_int]
 user32.GetSystemMetrics.restype = ctypes.c_int
 
 user32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
 user32.SetWindowDisplayAffinity.restype = wintypes.BOOL
 
-user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
-user32.GetAncestor.restype = wintypes.HWND
+user32.RegisterClassExW.argtypes = [ctypes.POINTER(WNDCLASSEXW)]
+user32.RegisterClassExW.restype = wintypes.ATOM
+
+user32.CreateWindowExW.argtypes = [
+    wintypes.DWORD,
+    wintypes.LPCWSTR,
+    wintypes.LPCWSTR,
+    wintypes.DWORD,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    wintypes.HWND,
+    wintypes.HMENU,
+    wintypes.HINSTANCE,
+    ctypes.c_void_p,
+]
+user32.CreateWindowExW.restype = wintypes.HWND
+
+user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.ShowWindow.restype = wintypes.BOOL
+
+user32.UpdateWindow.argtypes = [wintypes.HWND]
+user32.UpdateWindow.restype = wintypes.BOOL
+
+user32.DestroyWindow.argtypes = [wintypes.HWND]
+user32.DestroyWindow.restype = wintypes.BOOL
+
+user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, WPARAM, LPARAM]
+user32.PostMessageW.restype = wintypes.BOOL
+
+user32.PostQuitMessage.argtypes = [ctypes.c_int]
+user32.PostQuitMessage.restype = None
+
+user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, WPARAM, LPARAM]
+user32.DefWindowProcW.restype = LRESULT
+
+user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+user32.GetMessageW.restype = wintypes.BOOL
+
+user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+user32.TranslateMessage.restype = wintypes.BOOL
+
+user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+user32.DispatchMessageW.restype = LRESULT
+
+user32.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
+user32.RegisterHotKey.restype = wintypes.BOOL
+
+user32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.UnregisterHotKey.restype = wintypes.BOOL
+
+user32.BeginPaint.argtypes = [wintypes.HWND, ctypes.POINTER(PAINTSTRUCT)]
+user32.BeginPaint.restype = wintypes.HDC
+
+user32.EndPaint.argtypes = [wintypes.HWND, ctypes.POINTER(PAINTSTRUCT)]
+user32.EndPaint.restype = wintypes.BOOL
+
+user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+user32.GetClientRect.restype = wintypes.BOOL
+
+user32.DrawTextW.argtypes = [wintypes.HDC, wintypes.LPCWSTR, ctypes.c_int, ctypes.POINTER(wintypes.RECT), wintypes.UINT]
+user32.DrawTextW.restype = ctypes.c_int
 
 user32.BlockInput.argtypes = [wintypes.BOOL]
 user32.BlockInput.restype = wintypes.BOOL
@@ -43,20 +173,57 @@ user32.LockWorkStation.argtypes = []
 user32.LockWorkStation.restype = wintypes.BOOL
 
 
-# ==================== Privacy Curtain (WDA_EXCLUDEFROMCAPTURE) ====================
+def _curtain_wndproc(hwnd, msg, wparam, lparam):
+    if msg == WM_HOTKEY:
+        if wparam == HOTKEY_ID_EXIT:
+            user32.UnregisterHotKey(hwnd, HOTKEY_ID_EXIT)
+            user32.DestroyWindow(hwnd)
+            return 0
+    elif msg == WM_CLOSE:
+        user32.UnregisterHotKey(hwnd, HOTKEY_ID_EXIT)
+        user32.DestroyWindow(hwnd)
+        return 0
+    elif msg == WM_DESTROY:
+        user32.UnregisterHotKey(hwnd, HOTKEY_ID_EXIT)
+        user32.PostQuitMessage(0)
+        return 0
+    elif msg == WM_PAINT:
+        ps = PAINTSTRUCT()
+        hdc = user32.BeginPaint(hwnd, ctypes.byref(ps))
+        if hdc:
+            try:
+                rect = wintypes.RECT()
+                user32.GetClientRect(hwnd, ctypes.byref(rect))
+                gdi32.SetBkMode(hdc, TRANSPARENT)
+                gdi32.SetTextColor(hdc, 0x00E5E5E5)
+                notice = f"{MESSAGES['privacy']['curtain_title']}\n\n{MESSAGES['privacy']['curtain_body']}"
+                mid_y = max(0, (rect.bottom - rect.top) // 2 - 40)
+                text_rect = wintypes.RECT(rect.left + 40, mid_y, max(rect.left + 80, rect.right - 40), rect.bottom)
+                user32.DrawTextW(hdc, notice, -1, ctypes.byref(text_rect), DT_CENTER | DT_WORDBREAK)
+            finally:
+                user32.EndPaint(hwnd, ctypes.byref(ps))
+            return 0
+    return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+
+# Keep module-level reference so GC never frees the Win32 WNDPROC thunk
+_CURTAIN_WNDPROC_CB = WNDPROC(_curtain_wndproc)
+
+
+# ==================== Privacy Curtain (Pure Win32 + WDA_EXCLUDEFROMCAPTURE) ====================
 class PrivacyCurtainManager:
     """
-    Displays a black borderless topmost fullscreen window across the virtual desktop
-    while calling SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) so physical
-    monitors go dark while DXGI dxcam / GDI mss still capture the desktop normally.
-    Local user can always dismiss instantly with Ctrl+Alt+P.
+    Displays a pure Win32 borderless topmost black window across the virtual desktop,
+    calls SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) BEFORE ShowWindow so
+    physical monitors go dark while DXGI/GDI still capture normally, and registers a
+    system-wide Ctrl+Alt+P emergency hotkey via RegisterHotKey.
     """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._active = False
         self._thread: Optional[threading.Thread] = None
-        self._root: Optional[tk.Tk] = None
+        self._hwnd: Optional[int] = None
         self._ready_evt = threading.Event()
         self._start_ok = False
 
@@ -76,7 +243,11 @@ class PrivacyCurtainManager:
                 return True
             self._ready_evt.clear()
             self._start_ok = False
-            self._thread = threading.Thread(target=self._run_curtain_window, daemon=True)
+            self._thread = threading.Thread(
+                target=self._run_curtain_window,
+                name="td_privacy_curtain",
+                daemon=True,
+            )
             self._thread.start()
 
         self._ready_evt.wait(timeout=3.0)
@@ -85,27 +256,16 @@ class PrivacyCurtainManager:
 
     def force_disable(self) -> None:
         with self._lock:
-            root = self._root
+            hwnd = self._hwnd
             self._active = False
-        if root is not None:
+        if hwnd:
             try:
-                root.after(0, self._destroy_root_safe, root)
+                user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
             except Exception:
                 pass
 
-    @staticmethod
-    def _destroy_root_safe(root: tk.Tk) -> None:
-        try:
-            root.quit()
-        except Exception:
-            pass
-        try:
-            root.destroy()
-        except Exception:
-            pass
-
     def _run_curtain_window(self) -> None:
-        root: Optional[tk.Tk] = None
+        hwnd = None
         try:
             switch_to_input_desktop()
             vx = int(user32.GetSystemMetrics(SM_XVIRTUALSCREEN))
@@ -113,73 +273,101 @@ class PrivacyCurtainManager:
             vw = max(640, int(user32.GetSystemMetrics(SM_CXVIRTUALSCREEN)))
             vh = max(480, int(user32.GetSystemMetrics(SM_CYVIRTUALSCREEN)))
 
-            root = tk.Tk()
-            root.overrideredirect(True)
-            root.configure(bg="#000000")
-            root.attributes("-topmost", True)
-            root.geometry(f"{vw}x{vh}+{vx}+{vy}")
+            hinstance = kernel32.GetModuleHandleW(None)
+            black_brush = gdi32.GetStockObject(BLACK_BRUSH)
 
-            container = tk.Frame(root, bg="#000000")
-            container.place(relx=0.5, rely=0.5, anchor="center")
+            wc = WNDCLASSEXW()
+            wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
+            wc.style = 0
+            wc.lpfnWndProc = _CURTAIN_WNDPROC_CB
+            wc.cbClsExtra = 0
+            wc.cbWndExtra = 0
+            wc.hInstance = hinstance
+            wc.hIcon = None
+            wc.hCursor = None
+            wc.hbrBackground = black_brush
+            wc.lpszMenuName = None
+            wc.lpszClassName = CURTAIN_CLASS_NAME
+            wc.hIconSm = None
 
-            tk.Label(
-                container,
-                text=MESSAGES["privacy"]["curtain_title"],
-                bg="#000000",
-                fg="#E5E5E5",
-                font=("Segoe UI Semibold", 18),
-            ).pack(pady=(0, 10))
-
-            tk.Label(
-                container,
-                text=MESSAGES["privacy"]["curtain_body"],
-                bg="#000000",
-                fg="#8A8A8A",
-                font=("Segoe UI", 11),
-            ).pack()
-
-            def _escape(_event=None):
-                self.force_disable()
-
-            root.bind_all("<Control-Alt-p>", _escape)
-            root.bind_all("<Control-Alt-P>", _escape)
-            root.update_idletasks()
-            root.update()
-
-            hwnd_raw = int(root.winfo_id())
-            hwnd_top = int(user32.GetAncestor(hwnd_raw, GA_ROOT) or hwnd_raw)
-            ok = bool(user32.SetWindowDisplayAffinity(hwnd_top, WDA_EXCLUDEFROMCAPTURE))
-            if not ok and hwnd_top != hwnd_raw:
-                ok = bool(user32.SetWindowDisplayAffinity(hwnd_raw, WDA_EXCLUDEFROMCAPTURE))
-
-            if not ok:
-                # Never leave an un-excluded black overlay that blinds remote capture
-                self._destroy_root_safe(root)
+            atom = user32.RegisterClassExW(ctypes.byref(wc))
+            if not atom and ctypes.get_last_error() != ERROR_CLASS_ALREADY_EXISTS:
                 with self._lock:
-                    self._root = None
                     self._active = False
                     self._start_ok = False
                 self._ready_evt.set()
                 return
 
+            hwnd = user32.CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                CURTAIN_CLASS_NAME,
+                MESSAGES["privacy"]["curtain_title"],
+                WS_POPUP,
+                vx,
+                vy,
+                vw,
+                vh,
+                None,
+                None,
+                hinstance,
+                None,
+            )
+            if not hwnd:
+                with self._lock:
+                    self._active = False
+                    self._start_ok = False
+                self._ready_evt.set()
+                return
+
+            # CRITICAL: Set WDA_EXCLUDEFROMCAPTURE BEFORE ShowWindow so remote capture is never blinded
+            ok = bool(user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE))
+            if not ok:
+                user32.DestroyWindow(hwnd)
+                hwnd = None
+                with self._lock:
+                    self._hwnd = None
+                    self._active = False
+                    self._start_ok = False
+                self._ready_evt.set()
+                return
+
+            # Register system-wide Ctrl+Alt+P emergency exit hotkey (works even without focus)
+            user32.RegisterHotKey(hwnd, HOTKEY_ID_EXIT, MOD_CONTROL | MOD_ALT, ord("P"))
+
+            user32.ShowWindow(hwnd, SW_SHOW)
+            user32.UpdateWindow(hwnd)
+
             with self._lock:
-                self._root = root
+                self._hwnd = int(hwnd)
                 self._active = True
                 self._start_ok = True
             self._ready_evt.set()
 
-            root.mainloop()
+            msg = wintypes.MSG()
+            while True:
+                ret = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
+                if ret <= 0:
+                    break
+                user32.TranslateMessage(ctypes.byref(msg))
+                user32.DispatchMessageW(ctypes.byref(msg))
         except Exception:
             with self._lock:
                 self._active = False
                 self._start_ok = False
             self._ready_evt.set()
         finally:
-            if root is not None:
-                self._destroy_root_safe(root)
+            if hwnd:
+                try:
+                    user32.UnregisterHotKey(hwnd, HOTKEY_ID_EXIT)
+                except Exception:
+                    pass
+                try:
+                    user32.DestroyWindow(hwnd)
+                except Exception:
+                    pass
             with self._lock:
-                if self._root is root:
-                    self._root = None
+                if self._hwnd == (int(hwnd) if hwnd else None):
+                    self._hwnd = None
                 self._active = False
 
 

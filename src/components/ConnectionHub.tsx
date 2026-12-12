@@ -73,13 +73,16 @@ export const ConnectionHub: React.FC<ConnectionHubProps> = ({
   const [wolBusyId, setWolBusyId] = useState<string | null>(null);
   const wolToastTimer = useRef<number | null>(null);
 
-  // Support optional 1-click query prefill (?id=...&pw=...)
+  // Support optional 1-click query prefill (?id=...&pw=...) and scrub sensitive params immediately
   useEffect(() => {
     const q = new URLSearchParams(window.location.search);
     const qId = q.get('id');
     const qPw = q.get('pw');
     if (qId) setRemoteId(formatRemoteId(qId));
     if (qPw) setPassword(qPw);
+    if (q.has('id') || q.has('pw')) {
+      window.history.replaceState({}, '', window.location.pathname);
+    }
     return () => {
       if (wolToastTimer.current) window.clearTimeout(wolToastTimer.current);
     };

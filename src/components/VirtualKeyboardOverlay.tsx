@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ChevronDown, ChevronUp, X } from 'lucide-react';
 import type { KeyDefinition, KeyInputPacket, ModifierKey } from '../types/rustdesk';
 import { MESSAGES } from '../i18n/messages';
@@ -25,22 +25,47 @@ export const VirtualKeyboardOverlay: React.FC<VirtualKeyboardOverlayProps> = ({
   const [expanded, setExpanded] = useState(false);
   const [showFnRow, setShowFnRow] = useState(true);
   const [activeModifiers, setActiveModifiers] = useState<ModifierKey[]>([]);
+  const activeModifiersRef = useRef<ModifierKey[]>([]);
+  const onKeyPacketRef = useRef(onKeyPacket);
+  onKeyPacketRef.current = onKeyPacket;
+
+  const releaseAllModifiers = useCallback(() => {
+    const mods = activeModifiersRef.current;
+    if (mods.length === 0) return;
+    activeModifiersRef.current = [];
+    setActiveModifiers([]);
+    mods.forEach((mod) => {
+      onKeyPacketRef.current({ type: 'key', key: mod, down: false });
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!visible) {
+      releaseAllModifiers();
+    }
+  }, [visible, releaseAllModifiers]);
+
+  useEffect(() => {
+    return () => {
+      const mods = activeModifiersRef.current;
+      if (mods.length > 0) {
+        activeModifiersRef.current = [];
+        mods.forEach((mod) => {
+          onKeyPacketRef.current({ type: 'key', key: mod, down: false });
+        });
+      }
+    };
+  }, []);
 
   if (!visible) return null;
 
   const toggleModifier = (mod: ModifierKey) => {
-    setActiveModifiers((prev) => {
-      const exists = prev.includes(mod);
-      onKeyPacket({ type: 'key', key: mod, down: !exists });
-      return exists ? prev.filter((m) => m !== mod) : [...prev, mod];
-    });
-  };
-
-  const releaseAllModifiers = () => {
-    activeModifiers.forEach((mod) => {
-      onKeyPacket({ type: 'key', key: mod, down: false });
-    });
-    setActiveModifiers([]);
+    const current = activeModifiersRef.current;
+    const exists = current.includes(mod);
+    const next = exists ? current.filter((m) => m !== mod) : [...current, mod];
+    activeModifiersRef.current = next;
+    setActiveModifiers(next);
+    onKeyPacket({ type: 'key', key: mod, down: !exists });
   };
 
   const handleKeyPress = (keyDef: KeyDefinition) => {
@@ -49,22 +74,23 @@ export const VirtualKeyboardOverlay: React.FC<VirtualKeyboardOverlayProps> = ({
       return;
     }
 
+    const currentMods = activeModifiersRef.current;
     onKeyPacket({
       type: 'key',
       key: keyDef.rustdeskKey,
       code: keyDef.code,
       down: true,
-      modifiers: activeModifiers,
+      modifiers: currentMods,
     });
     onKeyPacket({
       type: 'key',
       key: keyDef.rustdeskKey,
       code: keyDef.code,
       down: false,
-      modifiers: activeModifiers,
+      modifiers: currentMods,
     });
 
-    if (activeModifiers.length > 0) {
+    if (currentMods.length > 0) {
       releaseAllModifiers();
     }
   };
