@@ -1,25 +1,34 @@
 # Dependencies
 node_modules/
 
-# Build output
+# Build output & caches
 dist/
 dist-release/
 host-agent/build/
 host-agent/dist/
 host-agent/dist-release/
 host-agent/*.spec
+!host-agent/TouchDesk-Host-Win64.spec
 **/__pycache__/
 *.pyc
 tsconfig.tsbuildinfo
 
+# Runtime secrets, host configs & updater artifacts
+.env
+.env*
+.dev.vars
+config.json
+**/config.json
+runtime_state.json
+**/runtime_state.json
+ipc_approval.json
+**/ipc_approval.json
+*.bak
+*.tdpart
+
 # Logs
 *.log
 npm-debug.log*
-
-# Environment files
-.env
-.env.local
-.env.*.local
 
 # OS / Editor
 .DS_Store
