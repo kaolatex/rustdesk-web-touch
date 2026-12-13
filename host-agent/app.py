@@ -1655,7 +1655,7 @@ class HostEngine:
         if mtype == "pong":
             return
 
-        if mtype == "client_joined":
+        if mtype in ("client_joined", "request_challenge"):
             nonce = self.security.issue_nonce(client_id)
             try:
                 await ws.send(
@@ -1741,6 +1741,7 @@ class HostEngine:
 
             auth_nonce = str(msg.get("authNonce") or "")
             password_hash = str(msg.get("passwordHash") or "")
+            password_upper_hash = str(msg.get("passwordUpperHash") or "")
             legacy_password = str(msg.get("password") or "")
             client_device_id = str(msg.get("clientDeviceId") or "")
             client_name = str(msg.get("clientName") or "Web Client")
@@ -1757,7 +1758,19 @@ class HostEngine:
                 client_device_id=client_device_id,
                 client_key=client_ip_hash,
                 nonce_client_id=client_id,
+                password_upper_hash=password_upper_hash,
             )
+
+            try:
+                audit_path = PROGRAM_DATA_DIR / "auth_audit.log"
+                if audit_path.exists() and audit_path.stat().st_size > 65536:
+                    tail = audit_path.read_bytes()[-32768:]
+                    audit_path.write_bytes(tail)
+                ts_str = time.strftime("%Y-%m-%d %H:%M:%S")
+                with audit_path.open("a", encoding="utf-8") as fh:
+                    fh.write(f"{ts_str} | client={client_id} | decision={decision} | reason={mode_or_reason}\n")
+            except Exception:
+                pass
 
             if decision == "denied":
                 await ws.send(
@@ -2276,6 +2289,10 @@ class TouchDeskHostApp:
         self._pending_update: Optional[dict] = None
         self._active_approval_req_id: Optional[str] = None
         self._current_otp = get_or_create_otp()
+        try:
+            self._cfg_mtime = get_config_path().stat().st_mtime
+        except Exception:
+            self._cfg_mtime = 0.0
 
         self.root = tk.Tk()
         self.root.title(MESSAGES["window"]["title"].format(version=APP_VERSION))
@@ -2674,6 +2691,22 @@ class TouchDeskHostApp:
 
     def _poll_ipc_and_state(self):
         try:
+            try:
+                cfg_path = get_config_path()
+                if cfg_path.exists():
+                    mtime = cfg_path.stat().st_mtime
+                    if mtime != self._cfg_mtime:
+                        self._cfg_mtime = mtime
+                        latest_cfg = load_or_create_config()
+                        self.cfg.update(latest_cfg)
+                        fmt_id = format_device_id(self.cfg["device_id"])
+                        if fmt_id != self.id_var.get():
+                            self.id_var.set(fmt_id)
+                        if self.cfg["password"] != self.pw_var.get():
+                            self.pw_var.set(self.cfg["password"])
+            except Exception:
+                pass
+
             shared_otp = get_or_create_otp()
             if shared_otp and shared_otp != self.otp_var.get():
                 self._current_otp = shared_otp

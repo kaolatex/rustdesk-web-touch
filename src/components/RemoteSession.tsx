@@ -27,6 +27,7 @@ import { TelemetryHud } from './TelemetryHud';
 import { FileTransferModal } from './FileTransferModal';
 import { SecurityControlPopover } from './SecurityControlPopover';
 import {
+  clearActiveSession,
   formatRemoteId,
   loadSavedHosts,
   normalizeRemoteId,
@@ -41,6 +42,7 @@ const BLOB_REVOKE_DELAY_MS = 300_000;
 
 interface RemoteSessionProps {
   params: ConnectionParams;
+  onAuthenticated?: () => void;
   onDisconnect: () => void;
 }
 
@@ -131,8 +133,11 @@ function isNonRetryableAuthError(msg: string | null): boolean {
 
 export const RemoteSession: React.FC<RemoteSessionProps> = ({
   params,
+  onAuthenticated,
   onDisconnect,
 }) => {
+  const onAuthenticatedRef = useRef(onAuthenticated);
+  onAuthenticatedRef.current = onAuthenticated;
   const clientRef = useRef<RustDeskWebClient | null>(null);
   const surfaceRef = useRef<TouchSurfaceHandle | null>(null);
   const nativeKbRef = useRef<NativeKeyboardHandle | null>(null);
@@ -365,6 +370,7 @@ export const RemoteSession: React.FC<RemoteSessionProps> = ({
           clearReconnectTimer();
           setErrorMsg(null);
           setPhase('connected');
+          onAuthenticatedRef.current?.();
           if (detail) setStatusDetail(detail);
           return;
         }
@@ -412,6 +418,9 @@ export const RemoteSession: React.FC<RemoteSessionProps> = ({
           return;
         }
         clearReconnectTimer();
+        if (isNonRetryableAuthError(msg)) {
+          clearActiveSession();
+        }
         setPhase('error');
         setErrorMsg(msg);
       },

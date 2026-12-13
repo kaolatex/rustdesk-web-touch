@@ -182,7 +182,7 @@ export const ConnectionHub: React.FC<ConnectionHubProps> = ({
     setFormError(null);
     onConnect({
       remoteId: cleanId,
-      password,
+      password: password.trim(),
       rememberPassword,
       server: buildServerConfig(),
       demoMode: false,
@@ -192,7 +192,7 @@ export const ConnectionHub: React.FC<ConnectionHubProps> = ({
   const handleQuickConnect = (host: SavedHost) => {
     onConnect({
       remoteId: host.remoteId,
-      password: host.password ?? '',
+      password: (host.password ?? '').trim(),
       alias: host.alias,
       rememberPassword: host.rememberPassword,
       server: {
@@ -259,6 +259,9 @@ export const ConnectionHub: React.FC<ConnectionHubProps> = ({
                 id="remote-password"
                 type={showPassword ? 'text' : 'password'}
                 autoComplete="current-password"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
                 placeholder={MESSAGES.hub.passwordPlaceholder}
                 className="field-input"
                 style={{ paddingRight: 46 }}

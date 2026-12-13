@@ -232,6 +232,7 @@ export class RustDeskWebClient {
   private offerStartDelayId: number | null = null;
 
   private receivedAuthNonce: string | null = null;
+  private authNonceRetried = false;
   private authChallengePromise: Promise<string | null> | null = null;
   private resolveAuthChallenge: ((nonce: string | null) => void) | null = null;
 
@@ -348,8 +349,13 @@ export class RustDeskWebClient {
     }
   }
 
-  private connectInternal(params: ConnectionParams, forceRelay: boolean) {
+  private connectInternal(
+    params: ConnectionParams,
+    forceRelay: boolean,
+    preserveNonceRetry = false
+  ) {
     this.disconnect();
+    if (!preserveNonceRetry) this.authNonceRetried = false;
     this.closed = false;
     this.disconnectNotified = false;
     this.lastConnectParams = params;
@@ -425,6 +431,11 @@ export class RustDeskWebClient {
 
     ws.onopen = () => {
       if (this.closed || this.signalWs !== ws) return;
+      try {
+        ws.send(JSON.stringify({ type: 'request_challenge' }));
+      } catch {
+        // Host will still issue a challenge on client_joined
+      }
       // Wait briefly for signaling worker's immediate room_status (carries dynamic TURN iceServers)
       this.offerStartDelayId = window.setTimeout(() => {
         this.offerStartDelayId = null;
@@ -513,7 +524,14 @@ export class RustDeskWebClient {
           this.callbacks.onError(MESSAGES.errors.approvalRejected);
         } else if (code === 'approval_timeout' || /approval.?timeout|หมดเวลารอ/i.test(rawErr)) {
           this.callbacks.onError(MESSAGES.errors.approvalTimeout);
-        } else if (code === 'wrong_password' || /password|pass|รหัสผ่าน|auth/i.test(rawErr)) {
+        } else if (code === 'auth_nonce_invalid') {
+          if (!this.authNonceRetried && this.lastConnectParams) {
+            this.authNonceRetried = true;
+            this.connectInternal(this.lastConnectParams, forceRelay, true);
+            return;
+          }
+          this.callbacks.onError(MESSAGES.errors.genericAuthFailed);
+        } else if (code === 'wrong_password' || /password|รหัสผ่าน/i.test(rawErr)) {
           this.callbacks.onError(MESSAGES.errors.wrongPassword);
         } else if (code === 'host_offline' || /offline|not found|ไม่ออนไลน์|ไม่พบ/i.test(rawErr)) {
           this.callbacks.onError(MESSAGES.errors.hostOffline(cleanId));
@@ -1074,7 +1092,18 @@ export class RustDeskWebClient {
       ? Promise.resolve(this.receivedAuthNonce)
       : Promise.race<string | null>([
           this.authChallengePromise ?? Promise.resolve(null),
-          new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 2000)),
+          new Promise<null>((resolve) => {
+            window.setTimeout(() => {
+              if (!this.receivedAuthNonce && ws.readyState === WebSocket.OPEN) {
+                try {
+                  ws.send(JSON.stringify({ type: 'request_challenge' }));
+                } catch {
+                  // ignore
+                }
+              }
+            }, 800);
+            window.setTimeout(() => resolve(null), 5000);
+          }),
         ]);
 
     const iceWait = new Promise<void>((resolve) => {
@@ -1094,10 +1123,22 @@ export class RustDeskWebClient {
     const [hostNonce] = await Promise.all([challengeWait, iceWait]);
     if (this.closed || this.pc !== pc) return;
 
-    const authNonce = hostNonce || this.receivedAuthNonce || generateRandomHex(8);
+    const authNonce = hostNonce || this.receivedAuthNonce || '';
+    const cleanPw = params.password.trim();
     let passwordHash: string | null = null;
-    if (params.password) {
-      passwordHash = await computeSha256Hex(`${cleanId}:${authNonce}:${params.password}`);
+    let passwordUpperHash: string | null = null;
+    if (cleanPw) {
+      if (!authNonce) {
+        this.clearConnectTimer();
+        this.callbacks.onPhaseChange('error');
+        this.callbacks.onError(MESSAGES.errors.genericAuthFailed);
+        this.cleanupWebRTC();
+        return;
+      }
+      passwordHash = await computeSha256Hex(`${cleanId}:${authNonce}:${cleanPw}`);
+      passwordUpperHash = await computeSha256Hex(
+        `${cleanId}:${authNonce}:${cleanPw.toUpperCase()}`
+      );
       if (this.closed || this.pc !== pc) return;
       if (!passwordHash) {
         this.clearConnectTimer();
@@ -1120,7 +1161,7 @@ export class RustDeskWebClient {
     const offerPayload: Record<string, unknown> = {
       type: 'auth_offer',
       authNonce,
-      requestApproval: !params.password,
+      requestApproval: !cleanPw,
       clientDeviceId: getOrCreateClientDeviceId(),
       clientName: navigator.platform || 'Web Client',
       webcodecs: canUseWebCodecs,
@@ -1130,6 +1171,9 @@ export class RustDeskWebClient {
     };
     if (passwordHash) {
       offerPayload.passwordHash = passwordHash;
+    }
+    if (passwordUpperHash) {
+      offerPayload.passwordUpperHash = passwordUpperHash;
     }
 
     ws.send(JSON.stringify(offerPayload));

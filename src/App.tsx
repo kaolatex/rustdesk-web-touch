@@ -51,18 +51,20 @@ export const App: React.FC = () => {
   }, []);
 
   const handleConnect = (params: ConnectionParams) => {
-    if (!params.demoMode) {
-      const updated = saveHost({
-        remoteId: params.remoteId,
-        alias: params.alias ?? '',
-        password: params.password,
-        rememberPassword: Boolean(params.rememberPassword),
-        server: params.server,
-      });
-      setSavedHosts(updated);
-      saveActiveSession(params);
-    }
     setActiveSession(params);
+  };
+
+  const handleSessionAuthenticated = (params: ConnectionParams) => {
+    if (params.demoMode) return;
+    const updated = saveHost({
+      remoteId: params.remoteId,
+      alias: params.alias ?? '',
+      password: params.password,
+      rememberPassword: Boolean(params.rememberPassword),
+      server: params.server,
+    });
+    setSavedHosts(updated);
+    saveActiveSession(params);
   };
 
   const handleOpenSandbox = () => {
@@ -88,6 +90,7 @@ export const App: React.FC = () => {
     return (
       <RemoteSession
         params={activeSession}
+        onAuthenticated={() => handleSessionAuthenticated(activeSession)}
         onDisconnect={handleDisconnect}
       />
     );

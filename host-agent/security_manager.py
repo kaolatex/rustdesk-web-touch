@@ -275,6 +275,7 @@ class SecurityManager:
         client_device_id: str,
         client_key: str,
         nonce_client_id: str = "",
+        password_upper_hash: str = "",
     ) -> tuple[str, str, str]:
         """
         Verify incoming client authentication request.
@@ -290,6 +291,7 @@ class SecurityManager:
         clean_dev_id = str(device_id or "").replace(" ", "").strip()
         nonce = str(auth_nonce or "").strip()
         pw_hash = str(password_hash or "").strip().lower()
+        pw_upper_hash = str(password_upper_hash or "").strip().lower()
         legacy_pw = str(legacy_password or "")
         client_dev = str(client_device_id or "").replace(" ", "").strip()
 
@@ -311,37 +313,33 @@ class SecurityManager:
 
         # 4) Reject plaintext legacy_password or missing hash outright
         if not pw_hash or not nonce:
-            just_locked = self._record_failure(rate_key, now)
-            if just_locked:
-                return ("denied", "rate_limited", MESSAGES["errors"]["rate_limited"])
             return ("denied", "auth_nonce_invalid", MESSAGES["errors"]["auth_nonce_invalid"])
 
         # 5) Enforce Host-issued single-use authNonce (zero replay, zero client-chosen nonce)
         if not self.consume_nonce(nonce_key, nonce):
-            just_locked = self._record_failure(rate_key, now)
-            if just_locked:
-                return ("denied", "rate_limited", MESSAGES["errors"]["rate_limited"])
             return ("denied", "auth_nonce_invalid", MESSAGES["errors"]["auth_nonce_invalid"])
 
         # 6) Match Permanent Password (hashed with single-use Host nonce)
-        perm_pw = str(cfg.get("password") or "")
+        perm_pw = str(cfg.get("password") or "").strip()
         if perm_pw:
             expected_perm = compute_auth_hash(clean_dev_id, nonce, perm_pw)
             if hmac.compare_digest(pw_hash, expected_perm):
                 self._clear_failures(rate_key)
                 return ("accepted", "permanent", "")
 
-        # 7) Match One-Time Password (OTP)
+        # 7) Match One-Time Password (OTP — case-insensitive for uppercase/lowercase/mixed input)
         cur_otp = str(otp or "").strip()
         if cur_otp:
-            expected_otp = compute_auth_hash(clean_dev_id, nonce, cur_otp)
-            if hmac.compare_digest(pw_hash, expected_otp):
-                self._clear_failures(rate_key)
-                return ("accepted", "otp", "")
-            expected_otp_upper = compute_auth_hash(clean_dev_id, nonce, cur_otp.upper())
-            if hmac.compare_digest(pw_hash, expected_otp_upper):
-                self._clear_failures(rate_key)
-                return ("accepted", "otp", "")
+            for candidate_otp in (cur_otp, cur_otp.upper(), cur_otp.lower()):
+                expected_otp = compute_auth_hash(clean_dev_id, nonce, candidate_otp)
+                if hmac.compare_digest(pw_hash, expected_otp):
+                    self._clear_failures(rate_key)
+                    return ("accepted", "otp", "")
+            if pw_upper_hash:
+                expected_otp_upper = compute_auth_hash(clean_dev_id, nonce, cur_otp.upper())
+                if hmac.compare_digest(pw_upper_hash, expected_otp_upper):
+                    self._clear_failures(rate_key)
+                    return ("accepted", "otp", "")
 
         # 8) Wrong password -> record failure & possibly engage lockout
         just_locked = self._record_failure(rate_key, now)
@@ -363,6 +361,7 @@ def verify_auth(
     client_device_id: str,
     client_key: str,
     nonce_client_id: str = "",
+    password_upper_hash: str = "",
 ) -> tuple[str, str, str]:
     """Module-level convenience wrapper delegating to the default SecurityManager."""
     return _DEFAULT_SECURITY_MANAGER.verify_auth(
@@ -375,6 +374,7 @@ def verify_auth(
         client_device_id=client_device_id,
         client_key=client_key,
         nonce_client_id=nonce_client_id,
+        password_upper_hash=password_upper_hash,
     )
 
 
